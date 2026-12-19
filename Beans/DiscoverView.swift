@@ -1059,6 +1059,7 @@ struct DiscoverView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 14) {
+                    aggregateRoamingCard
                     neteaseRecommendationCard(
                         title: "每日推荐",
                         subtitle: dailyRecommendationSubtitle,
@@ -1082,7 +1083,6 @@ struct DiscoverView: View {
                     ) {
                         startQQGuessYouLike()
                     }
-                    aggregateRoamingCard
                     Color.clear.frame(width: 0, height: 1)
                 }
                 .padding(.vertical, 3)
@@ -1100,6 +1100,7 @@ struct DiscoverView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 14) {
+                    aggregateRoamingCard
                     neteaseRecommendationCard(
                         title: "每日推荐",
                         subtitle: dailyRecommendationSubtitle,
@@ -1124,7 +1125,6 @@ struct DiscoverView: View {
                     ) {
                         startKugouPersonalFM()
                     }
-                    aggregateRoamingCard
                     Color.clear.frame(width: 0, height: 1)
                 }
                 .padding(.vertical, 3)
@@ -1142,6 +1142,7 @@ struct DiscoverView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 14) {
+                    aggregateRoamingCard
                     neteaseRecommendationCard(
                         title: "每日推荐",
                         subtitle: dailyRecommendationSubtitle,
@@ -1178,7 +1179,6 @@ struct DiscoverView: View {
                     ) {
                         startHeartbeatMode()
                     }
-                    aggregateRoamingCard
                     Color.clear.frame(width: 0, height: 1)
                 }
                 .padding(.vertical, 3)
@@ -1194,6 +1194,7 @@ struct DiscoverView: View {
             // 横滑歌曲卡：每日推荐前 8 首
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 12) {
+                    aggregateRoamingCard
                     ForEach(Array(dailySongs.prefix(8).enumerated()), id: \.element.identityKey) { index, song in
                         Button {
                             BeansHaptics.tap()
@@ -1354,6 +1355,7 @@ struct DiscoverView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 14) {
+                    aggregateRoamingCard
                     neteaseRecommendationCard(
                         title: "每日推荐",
                         subtitle: dailyRecommendationSubtitle,
@@ -1377,7 +1379,6 @@ struct DiscoverView: View {
                     ) {
                         startBodianPersonalFM()
                     }
-                    aggregateRoamingCard
                     if !bodianAPI.isLoggedIn {
                         neteaseRecommendationCard(
                             title: "登录波点音乐",
@@ -1412,7 +1413,7 @@ struct DiscoverView: View {
     private var aggregateRoamingCard: some View {
         neteaseRecommendationCard(
             title: "聚合漫游",
-            subtitle: "各平台漫游混在一起播",
+            subtitle: "网易云/QQ/酷狗/汽水/波点/酷我混播",
             icon: "shuffle.circle.fill",
             coverURL: nil,
             gradient: [Color(red: 0.45, green: 0.20, blue: 0.85), Color(red: 0.92, green: 0.30, blue: 0.62)],
@@ -1421,6 +1422,29 @@ struct DiscoverView: View {
         ) {
             startAggregateRoaming()
         }
+    }
+
+    /// 波点漫游：登录了用私人漫游，没登录/拉不到就用波点首页推荐兜底，
+    /// 保证波点始终参与聚合。
+    private func bodianRoamingSongs(loggedIn: Bool) async -> [Song] {
+        if loggedIn, let songs = try? await bodianAPI.personalFM(), !songs.isEmpty {
+            return songs
+        }
+        return (try? await bodianAPI.dailySongs(limit: 30)) ?? []
+    }
+
+    /// 酷我漫游：酷我没有私人漫游接口，用酷我热搜词拉热门歌参与聚合，
+    /// 播放走原有酷我取流（第三方音源解析），不降音质。
+    private func kuwoRoamingSongs() async -> [Song] {
+        var keywords = (try? await AdditionalCatalogSearchAPI.hotKeywords(for: .kuwo)) ?? []
+        if keywords.isEmpty { keywords = ["热门", "抖音热歌", "新歌"] }
+        var songs: [Song] = []
+        for keyword in keywords.shuffled().prefix(3) {
+            if let found = try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: keyword, limit: 15) {
+                songs.append(contentsOf: found)
+            }
+        }
+        return Array(songs.shuffled().prefix(30))
     }
 
     /// 跨平台聚合漫游：并行拉已登录各平台的私人漫游/猜你喜欢/汽水推荐，
@@ -1433,10 +1457,6 @@ struct DiscoverView: View {
         let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn
         let qishuiLoggedIn = qishuiAPI.isLoggedIn
         let bodianLoggedIn = bodianAPI.isLoggedIn
-        guard neteaseLoggedIn || qqLoggedIn || kugouLoggedIn || qishuiLoggedIn || bodianLoggedIn else {
-            ToastCenter.shared.show("请先登录至少一个音乐平台")
-            return
-        }
         recommendationActionLoading = "aggregateFM"
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
@@ -1448,9 +1468,9 @@ struct DiscoverView: View {
                 ? ((try? await KugouMusicAPI.shared.personalFM(limit: 30)) ?? []) : []
             async let qishuiSongs: [Song] = qishuiLoggedIn
                 ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
-            async let bodianSongs: [Song] = bodianLoggedIn
-                ? ((try? await bodianAPI.personalFM()) ?? []) : []
-            let buckets = await [neteaseSongs, qqSongs, kugouSongs, qishuiSongs, bodianSongs]
+            async let bodianSongs: [Song] = bodianRoamingSongs(loggedIn: bodianLoggedIn)
+            async let kuwoSongs: [Song] = kuwoRoamingSongs()
+            let buckets = await [neteaseSongs, qqSongs, kugouSongs, qishuiSongs, bodianSongs, kuwoSongs]
                 .filter { !$0.isEmpty }
             var seen = Set<String>()
             var mixed: [Song] = []
@@ -1527,6 +1547,7 @@ struct DiscoverView: View {
                     spacing: 14
                 ) {
                     // 汽水每日推荐：默认推荐流，点开进歌单页（可随机/全部播放）
+                    aggregateRoamingCard
                     neteaseRecommendationCard(
                         title: "每日推荐",
                         subtitle: dailySongs.isEmpty ? "默认推荐" : dailyRecommendationSubtitle,
@@ -1539,7 +1560,6 @@ struct DiscoverView: View {
                     ) {
                         startQishuiDaily()
                     }
-                    aggregateRoamingCard
                     ForEach(qishuiScenes.isEmpty ? [QishuiScene.defaultRecommendation] : qishuiScenes) { scene in
                         neteaseRecommendationCard(
                             title: scene.title,
