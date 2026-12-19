@@ -10,6 +10,7 @@ private enum DiscoverRoute: Hashable {
     case qqTopList(QQTopInfo)
     case kugouTopList(KugouTopInfo)
     case dailySongs([Song])
+    case platformDailySongs([Song], SearchProvider)
 }
 
 struct DiscoverView: View {
@@ -197,10 +198,8 @@ struct DiscoverView: View {
                             ForEach(homeOrder.filter { availableSections.contains($0) }, id: \.self) { key in
                                 switch key {
                                 case "每日推荐":
-                                    if source == .netease || source == .qishui || source == .bodian || !dailySongs.isEmpty {
-                                        dailySection
-                                            .sectionEntrance(delay: 0)
-                                    }
+                                    dailySection
+                                        .sectionEntrance(delay: 0)
                                 case "新碟上架":
                                     if source != .qq, !newAlbums.isEmpty {
                                         newAlbumsSection
@@ -335,6 +334,12 @@ struct DiscoverView: View {
         case .dailySongs(let songs):
             DailySongsSheet(songs: songs, source: source) { refreshedSongs in
                 replaceDailySongs(refreshedSongs, for: source)
+            }
+                .environmentObject(player)
+                .environmentObject(auth)
+        case .platformDailySongs(let songs, let provider):
+            DailySongsSheet(songs: songs, source: provider) { refreshedSongs in
+                replaceDailySongs(refreshedSongs, for: provider)
             }
                 .environmentObject(player)
                 .environmentObject(auth)
@@ -1029,24 +1034,212 @@ struct DiscoverView: View {
 
     // MARK: - 每日推荐
 
-    @ViewBuilder
+    /// 全平台同页显示（同 Coda，2026-12-19 用户要求）：不用再切换平台，
+    /// 聚合漫游 + 各平台漫游/猜你喜欢一行、各平台每日推荐一行、汽水听歌模式
+    /// 全部排在首页同一页；点哪张卡才拉哪个平台，音质走原取流不降。
     private var dailySection: some View {
-        if source == .qishui {
-            qishuiRecommendationCards
-        } else if dailySongsListStyle {
-            dailySongCards
-        } else if source == .netease {
-            neteaseRecommendationCards
-        } else if source == .qq {
-            qqRecommendationCards
-        } else if source == .kugou {
-            kugouRecommendationCards
-        } else if source == .bodian {
-            bodianRecommendationCards
-        } else if source == .qishui {
-            qishuiRecommendationCards
-        } else {
-            dailySongCards
+        VStack(alignment: .leading, spacing: 26) {
+            VStack(alignment: .leading, spacing: 14) {
+                if !isNativeClean {
+                    SectionHeader(title: "专属精选推荐")
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 14) {
+                        aggregateRoamingCard
+                        neteaseRecommendationCard(
+                            title: "网易云漫游",
+                            subtitle: "私人漫游 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.16, green: 0.22, blue: 0.42), Color(red: 0.41, green: 0.28, blue: 0.65)],
+                            loadingKey: "fm",
+                            emphasized: true
+                        ) { startPersonalFM() }
+                        neteaseRecommendationCard(
+                            title: "网易云心动",
+                            subtitle: "红心歌曲和相似推荐",
+                            icon: "heart.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.84, green: 0.16, blue: 0.38), Color(red: 0.98, green: 0.43, blue: 0.35)],
+                            loadingKey: "heartbeat",
+                            emphasized: true
+                        ) { startHeartbeatMode() }
+                        neteaseRecommendationCard(
+                            title: "QQ猜你喜欢",
+                            subtitle: "点开直接播放",
+                            icon: "heart.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.10, green: 0.72, blue: 0.38), Color(red: 0.16, green: 0.86, blue: 0.55)],
+                            loadingKey: "qqGuess",
+                            emphasized: true
+                        ) { startQQGuessYouLike() }
+                        neteaseRecommendationCard(
+                            title: "酷狗漫游",
+                            subtitle: "私人漫游 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.08, green: 0.46, blue: 0.82), Color(red: 0.18, green: 0.72, blue: 0.72)],
+                            loadingKey: "kugouFM",
+                            emphasized: true
+                        ) { startKugouPersonalFM() }
+                        neteaseRecommendationCard(
+                            title: "汽水推荐",
+                            subtitle: "默认推荐 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.85, green: 0.25, blue: 0.55)],
+                            loadingKey: "qishui-\(QishuiScene.defaultRecommendation.mode)",
+                            emphasized: true
+                        ) { startQishuiScene(.defaultRecommendation) }
+                        neteaseRecommendationCard(
+                            title: "波点漫游",
+                            subtitle: "私人漫游 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.20, green: 0.65, blue: 0.95), Color(red: 0.45, green: 0.35, blue: 0.98)],
+                            loadingKey: "bodianFM",
+                            emphasized: true
+                        ) { startBodianPersonalFM() }
+                        neteaseRecommendationCard(
+                            title: "酷我漫游",
+                            subtitle: "热门歌曲 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.95, green: 0.70, blue: 0.10), Color(red: 0.90, green: 0.45, blue: 0.12)],
+                            loadingKey: "kuwoFM",
+                            emphasized: true
+                        ) { startKuwoRoaming() }
+                        Color.clear.frame(width: 0, height: 1)
+                    }
+                    .padding(.vertical, 3)
+                    .frame(height: isNativeClean ? 178 : 166)
+                }
+                .beansCompatScrollClipDisabled()
+                .padding(.trailing, isNativeClean ? -24 : 0)
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                if !isNativeClean {
+                    SectionHeader(title: "每日推荐")
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 14) {
+                        neteaseRecommendationCard(
+                            title: "网易云每日",
+                            subtitle: "每天 6:00 更新",
+                            icon: "calendar",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.95, green: 0.36, blue: 0.28), Color(red: 0.96, green: 0.68, blue: 0.30)],
+                            loadingKey: "daily-netease",
+                            emphasized: true
+                        ) {
+                            openPlatformDaily(key: "daily-netease", title: "网易云每日推荐", provider: .netease) {
+                                (try? await NetEaseAPI.shared.dailyRecommend()) ?? []
+                            }
+                        }
+                        neteaseRecommendationCard(
+                            title: "QQ每日",
+                            subtitle: "每天 6:00 更新",
+                            icon: "calendar",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.15, green: 0.55, blue: 0.92), Color(red: 0.20, green: 0.78, blue: 0.84)],
+                            loadingKey: "daily-qq",
+                            emphasized: true
+                        ) {
+                            openPlatformDaily(key: "daily-qq", title: "QQ每日推荐", provider: .qq) {
+                                (try? await QQMusicAPI.shared.recommendSongs(limit: 30)) ?? []
+                            }
+                        }
+                        neteaseRecommendationCard(
+                            title: "酷狗每日",
+                            subtitle: "每天 6:00 更新",
+                            icon: "calendar",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.08, green: 0.46, blue: 0.82), Color(red: 0.30, green: 0.70, blue: 0.95)],
+                            loadingKey: "daily-kugou",
+                            emphasized: true
+                        ) {
+                            openPlatformDaily(key: "daily-kugou", title: "酷狗每日推荐", provider: .kugou) {
+                                await loadKugouDailySongs(limit: 30)
+                            }
+                        }
+                        neteaseRecommendationCard(
+                            title: "汽水每日",
+                            subtitle: "默认推荐",
+                            icon: "calendar",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.99, green: 0.72, blue: 0.25)],
+                            loadingKey: "qishuiDaily",
+                            emphasized: true
+                        ) { startQishuiDaily() }
+                        neteaseRecommendationCard(
+                            title: "波点每日",
+                            subtitle: "每天更新",
+                            icon: "calendar",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.55, green: 0.35, blue: 0.98), Color(red: 0.35, green: 0.20, blue: 0.85)],
+                            loadingKey: "daily-bodian",
+                            emphasized: true
+                        ) {
+                            openPlatformDaily(key: "daily-bodian", title: "波点每日推荐", provider: .bodian) {
+                                (try? await BodianMusicAPI.shared.dailySongs(limit: 30)) ?? []
+                            }
+                        }
+                        neteaseRecommendationCard(
+                            title: "酷我热门",
+                            subtitle: "点开直接播放",
+                            icon: "flame.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.95, green: 0.70, blue: 0.10), Color(red: 0.90, green: 0.45, blue: 0.12)],
+                            loadingKey: "kuwoFM",
+                            emphasized: true
+                        ) { startKuwoRoaming() }
+                        Color.clear.frame(width: 0, height: 1)
+                    }
+                    .padding(.vertical, 3)
+                    .frame(height: isNativeClean ? 178 : 166)
+                }
+                .beansCompatScrollClipDisabled()
+                .padding(.trailing, isNativeClean ? -24 : 0)
+            }
+
+            qishuiRecommendationCards(includeAggregateAndDaily: false)
+        }
+        .sheet(isPresented: $showBodianLogin) {
+            BodianLoginSheet()
+                .environmentObject(theme)
+        }
+    }
+
+    /// 点开某平台每日推荐：现拉该平台的歌再进歌单页（可随机/全部播放），
+    /// 歌单页刷新也按该平台拉，不受当前切换到的平台影响。
+    private func openPlatformDaily(key: String, title: String, provider: SearchProvider, fetch: @escaping () async -> [Song]) {
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = key
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            let songs = await fetch()
+            if songs.isEmpty {
+                ToastCenter.shared.show("\(title)暂时没有内容")
+            } else {
+                openRoute(DiscoverRoute.platformDailySongs(songs, provider))
+            }
+        }
+    }
+
+    /// 酷我漫游单点：热搜词拉热门歌直接播（酷我没有私人漫游接口）。
+    private func startKuwoRoaming() {
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = "kuwoFM"
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            let songs = await kuwoRoamingSongs()
+            if songs.isEmpty {
+                ToastCenter.shared.show("酷我漫游暂时没有推荐")
+            } else {
+                player.play(songs: songs, startAt: 0)
+                ToastCenter.shared.show("已开启酷我漫游")
+            }
         }
     }
 
@@ -1518,7 +1711,8 @@ struct DiscoverView: View {
         }
     }
 
-    private var qishuiRecommendationCards: some View {
+    @ViewBuilder
+    private func qishuiRecommendationCards(includeAggregateAndDaily: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             if !isNativeClean {
                 SectionHeader(title: "汽水漫游")
@@ -1546,19 +1740,21 @@ struct DiscoverView: View {
                     alignment: .leading,
                     spacing: 14
                 ) {
-                    // 汽水每日推荐：默认推荐流，点开进歌单页（可随机/全部播放）
-                    aggregateRoamingCard
-                    neteaseRecommendationCard(
-                        title: "每日推荐",
-                        subtitle: dailySongs.isEmpty ? "默认推荐" : dailyRecommendationSubtitle,
-                        icon: "calendar",
-                        coverURL: dailySongs.first?.coverURL,
-                        gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.99, green: 0.72, blue: 0.25)],
-                        loadingKey: "qishuiDaily",
-                        emphasized: true,
-                        translucent: player.currentSong?.coverURL != nil
-                    ) {
-                        startQishuiDaily()
+                    if includeAggregateAndDaily {
+                        // 汽水每日推荐：默认推荐流，点开进歌单页（可随机/全部播放）
+                        aggregateRoamingCard
+                        neteaseRecommendationCard(
+                            title: "每日推荐",
+                            subtitle: "默认推荐",
+                            icon: "calendar",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.99, green: 0.72, blue: 0.25)],
+                            loadingKey: "qishuiDaily",
+                            emphasized: true,
+                            translucent: player.currentSong?.coverURL != nil
+                        ) {
+                            startQishuiDaily()
+                        }
                     }
                     ForEach(qishuiScenes.isEmpty ? [QishuiScene.defaultRecommendation] : qishuiScenes) { scene in
                         neteaseRecommendationCard(
@@ -1607,11 +1803,6 @@ struct DiscoverView: View {
             if qishuiAPI.isLoggedIn, qishuiScenes.isEmpty {
                 qishuiScenes = (try? await qishuiAPI.listeningScenes()) ?? []
             }
-            if qishuiAPI.isLoggedIn, dailySongs.isEmpty {
-                let scene = qishuiScenes.first { $0.title == QishuiScene.defaultRecommendation.title }
-                    ?? QishuiScene.defaultRecommendation
-                dailySongs = (try? await qishuiAPI.feedSongs(scene: scene)) ?? []
-            }
         }
     }
 
@@ -1651,10 +1842,6 @@ struct DiscoverView: View {
             showQishuiLogin = true
             return
         }
-        if !dailySongs.isEmpty {
-            openRoute(DiscoverRoute.dailySongs(dailySongs))
-            return
-        }
         guard recommendationActionLoading == nil else { return }
         recommendationActionLoading = "qishuiDaily"
         Task { @MainActor in
@@ -1671,8 +1858,7 @@ struct DiscoverView: View {
                 if songs.isEmpty {
                     ToastCenter.shared.show("汽水每日推荐暂时没有内容")
                 } else {
-                    dailySongs = songs
-                    openRoute(DiscoverRoute.dailySongs(songs))
+                    openRoute(DiscoverRoute.platformDailySongs(songs, .qishui))
                 }
             } catch {
                 ToastCenter.shared.show("汽水每日推荐加载失败")
