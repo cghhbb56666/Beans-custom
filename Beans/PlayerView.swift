@@ -5291,8 +5291,11 @@ struct PlayerView: View {
     private func loadLyrics() async {
         guard let song else { return }
         let identity = song.identityKey
+        var gotLyrics = false
         func apply(_ parsed: [LyricLine]) {
-            guard self.song?.identityKey == identity, !parsed.isEmpty else { return }
+            guard self.song?.identityKey == identity,
+                  parsed.contains(where: { !$0.text.isEmpty }) else { return }
+            gotLyrics = true
             self.lyrics = parsed
         }
 
@@ -5317,6 +5320,8 @@ struct PlayerView: View {
             cacheKey = "qishui:\(song.qishuiID ?? song.identityKey)"
         } else if song.source == .bilibili {
             cacheKey = "bilibili:\(song.bilibiliID ?? song.identityKey)"
+        } else if song.source == .bodian {
+            cacheKey = "bodian:\(song.bodianID ?? song.identityKey)"
         } else {
             cacheKey = "netease:\(song.id)"
         }
@@ -5372,12 +5377,28 @@ struct PlayerView: View {
                     LyricsCache.shared.save(lyric: raw, translation: nil, for: cacheKey)
                 }
             }
+        } else if song.source == .bodian {
+            if let bodianID = song.bodianID,
+               let raw = try? await BodianMusicAPI.shared.lyricText(musicID: bodianID),
+               !raw.isEmpty {
+                apply(LyricParser.parse(raw))
+                LyricsCache.shared.save(lyric: raw, translation: nil, for: cacheKey)
+            }
         } else {
             if let (lrc, tlyric, yrc) = try? await NetEaseAPI.shared.lyricWithTranslation(id: song.id) {
                 apply(LyricParser.parse(lrc ?? "", translationRaw: tlyric, wordRaw: yrc, wordFormat: .neteaseYRC))
                 if let lrc, !lrc.isEmpty {
                     LyricsCache.shared.save(lyric: lrc, translation: tlyric, wordTiming: yrc, wordFormat: .neteaseYRC, for: cacheKey)
                 }
+            }
+        }
+
+        // 本平台没歌词：去别的平台找同名同歌手的歌词兜底，只借歌词不动取流。
+        if !gotLyrics, self.song?.identityKey == identity,
+           let raw = await CrossPlatformLyricFallback.lyric(for: song) {
+            apply(LyricParser.parse(raw))
+            if gotLyrics {
+                LyricsCache.shared.save(lyric: raw, translation: nil, for: cacheKey)
             }
         }
     }

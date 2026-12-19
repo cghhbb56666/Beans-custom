@@ -343,6 +343,20 @@ final class BodianMusicAPI: ObservableObject {
         return Array(songs(from: data["musicList"] as? [[String: Any]] ?? []).prefix(max(limit, 0)))
     }
 
+    /// 偶遇心动单曲（同 Coda 波点首页模块 type 3）：先从 home/index 找
+    /// 该模块的真实 id 再拉歌，找不到时退回固定 moduleId 3。
+    func encounterSongs(limit: Int = 30) async throws -> [Song] {
+        var moduleID = 3
+        if let index = try? await data("service/home/index"),
+           let modules = index["moduleList"] as? [[String: Any]],
+           let match = modules.first(where: { Self.int($0["type"]) == 3 }),
+           let id = Self.int(match["id"]) {
+            moduleID = id
+        }
+        let data = try await data("service/home/module", [("moduleId", String(moduleID))])
+        return Array(songs(from: data["musicList"] as? [[String: Any]] ?? []).prefix(max(limit, 0)))
+    }
+
     /// Personal FM / roaming batch; each call asks the server for a new one.
     func personalFM() async throws -> [Song] {
         let data = try await data("service/music/recommendList")

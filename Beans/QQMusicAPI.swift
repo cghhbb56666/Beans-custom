@@ -1579,6 +1579,54 @@ final class QQMusicAPI {
         .map { $0 }
     }
 
+    /// QQ 电台列表（同 Coda 首页“电台”栏目，需登录）。
+    struct QQRadioStation: Identifiable, Hashable {
+        let id: Int
+        let name: String
+        let coverURL: URL?
+    }
+
+    func radioStations() async throws -> [QQRadioStation] {
+        let qqAuth = QQMusicAuth.shared
+        guard qqAuth.isLoggedIn else { return [] }
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0, "uin": qqAuth.uin],
+            "radio": [
+                "module": "pf.radiosvr",
+                "method": "GetRadiolist",
+                "param": ["uin": qqAuth.uin],
+            ],
+        ]
+        let json = try await musicu(payload, cookie: qqAuth.cookieHeader, timeout: 12)
+        let groups = nestedArray(json, path: ["radio", "data", "radio_list"])
+        var seen = Set<Int>()
+        return groups.flatMap { $0["list"] as? [[String: Any]] ?? [] }.compactMap { row in
+            let id = (row["id"] as? Int) ?? Int(row["id"] as? String ?? "") ?? 0
+            guard id > 0, seen.insert(id).inserted,
+                  let name = row["title"] as? String, !name.isEmpty else { return nil }
+            return QQRadioStation(id: id, name: name,
+                                  coverURL: Self.normalizedQQImageURL(row["pic_url"]))
+        }
+    }
+
+    /// 点开某个 QQ 电台拉一批歌直接播（同 Coda）。
+    func radioSongs(id: Int, limit: Int = 30) async throws -> [Song] {
+        let qqAuth = QQMusicAuth.shared
+        guard qqAuth.isLoggedIn else { return [] }
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0, "uin": qqAuth.uin],
+            "radio": [
+                "module": "pf.radiosvr",
+                "method": "GetRadiosonglist",
+                "param": ["id": id, "firstplay": 0, "num": max(limit, 1)],
+            ],
+        ]
+        let json = try await musicu(payload, cookie: qqAuth.cookieHeader, timeout: 12)
+        let tracks = nestedArray(json, path: ["radio", "data", "track_list"])
+            + nestedArray(json, path: ["radio", "data", "songlist"])
+        return parseRecommendedSongs(tracks, limit: limit)
+    }
+
     /// QQ 音乐新碟上架，使用 musicu 的 NewAlbumServer。
     func newAlbums(limit: Int = 18, offset: Int = 0) async throws -> [Album] {
         let payload: [String: Any] = [

@@ -428,6 +428,56 @@ final class KugouMusicAPI {
         return Array(rows.compactMap(Self.mapCompleteTrack).prefix(max(limit, 1)))
     }
 
+    /// 酷狗手机版首页的歌曲推荐卡片（同 Coda）：专属好歌/近期热播/小众宝藏。
+    enum SongCard: Int, CaseIterable {
+        case forYou = 1, classics = 2, hot = 3, hiddenGems = 4, vip = 6
+    }
+
+    /// 歌曲推荐卡片。未登录也能返回，登录后“专属好歌”按账号推荐。
+    func cardSongs(_ card: SongCard, limit: Int = 30) async throws -> [Song] {
+        let auth = KugouMusicAuth.shared
+        auth.prepareDevice()
+        let clientTime = Int(Date().timeIntervalSince1970 * 1000)
+        let fakem = "60f7ebf1f812edbac3c63a7310001701760f"
+        let response = try await upstreamRequest(
+            "/singlecardrec.service/v1/single_card_recommend",
+            method: "POST",
+            params: ["card_id": "\(card.rawValue)", "fakem": fakem, "area_code": "1", "platform": "ios"],
+            data: [
+                "appid": Int(upstreamAppID) ?? 1005, "clientver": Int(upstreamClientVersion) ?? 20489,
+                "platform": "android", "clienttime": clientTime, "userid": Int(auth.userId) ?? 0,
+                "key": upstreamParamsKey("\(clientTime)"), "fakem": fakem, "area_code": 1, "mid": auth.mid,
+                "uuid": "-", "client_playlist": [], "u_info": "a0c35cd40af564444b5584c2754dedec",
+            ]
+        )
+        guard let data = response.json["data"] as? [String: Any],
+              let rows = data["song_list"] as? [[String: Any]] else {
+            throw NetEaseError.decoding("酷狗推荐卡片数据格式异常")
+        }
+        var seen = Set<String>()
+        return Array(rows.compactMap(Self.mapCompleteTrack)
+            .filter { seen.insert($0.identityKey).inserted }
+            .prefix(max(limit, 1)))
+    }
+
+    /// 新歌速递（酷狗手机版首页同名模块，同 Coda）。
+    func homeNewSongs(page: Int = 1, limit: Int = 30) async throws -> [Song] {
+        KugouMusicAuth.shared.prepareDevice()
+        let response = try await upstreamRequest(
+            "/musicadservice/container/v1/newsong_publish",
+            method: "POST",
+            data: ["rank_id": 21608, "userid": Int(KugouMusicAuth.shared.userId) ?? 0,
+                   "page": max(page, 1), "pagesize": min(max(limit, 1), 30), "tags": []]
+        )
+        guard let rows = response.json["data"] as? [[String: Any]] else {
+            throw NetEaseError.decoding("酷狗新歌速递数据格式异常")
+        }
+        var seen = Set<String>()
+        return Array(rows.compactMap(Self.mapCompleteTrack)
+            .filter { seen.insert($0.identityKey).inserted }
+            .prefix(max(limit, 1)))
+    }
+
     /// 加载独立的专辑列表；推荐歌曲仅作为接口不可用时的兜底。
     func newAlbums(limit: Int = 18) async throws -> [Album] {
         let target = min(max(limit, 1), 50)

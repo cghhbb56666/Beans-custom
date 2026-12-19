@@ -13,6 +13,13 @@ private enum DiscoverRoute: Hashable {
     case platformDailySongs([Song], SearchProvider)
 }
 
+/// 首页听歌模式下方的一个栏目货架（同 Coda）。
+private struct HomeDiscoveryShelf: Identifiable {
+    let title: String
+    let songs: [Song]
+    var id: String { title }
+}
+
 struct DiscoverView: View {
     @EnvironmentObject private var theme: ThemeStore
     @EnvironmentObject private var auth: AuthStore
@@ -35,6 +42,10 @@ struct DiscoverView: View {
     @State private var showQishuiLogin = false
     @ObservedObject private var qishuiAPI = QishuiMusicAPI.shared
     @State private var showBodianLogin = false
+    /// 听歌模式下方栏目（同 Coda）：近期热播/专属好歌/新歌速递/小众宝藏/偶遇心动单曲
+    @State private var homeShelves: [HomeDiscoveryShelf] = []
+    @State private var qqRadioStations: [QQMusicAPI.QQRadioStation] = []
+    @State private var homeShelvesLoaded = false
     @ObservedObject private var bodianAPI = BodianMusicAPI.shared
     @State private var showHomePlatformMenu = false
     @State private var showProfile = false
@@ -1204,10 +1215,136 @@ struct DiscoverView: View {
             }
 
             qishuiRecommendationCards(includeAggregateAndDaily: false)
+
+            homeDiscoveryShelves
         }
         .sheet(isPresented: $showBodianLogin) {
             BodianLoginSheet()
                 .environmentObject(theme)
+        }
+    }
+
+    // MARK: - 听歌模式下方栏目（同 Coda 首页货架）
+
+    /// 近期热播/专属好歌/新歌速递/小众宝藏（酷狗卡片）、偶遇心动单曲（波点）、
+    /// 电台（QQ）。哪栏拉不到就不显示哪栏，不拿假内容占位；点歌直接播整栏。
+    @ViewBuilder
+    private var homeDiscoveryShelves: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            ForEach(homeShelves) { shelf in
+                VStack(alignment: .leading, spacing: 14) {
+                    if !isNativeClean {
+                        SectionHeader(title: shelf.title)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 12) {
+                            ForEach(Array(shelf.songs.prefix(20).enumerated()),
+                                    id: \.element.identityKey) { index, song in
+                                Button {
+                                    BeansHaptics.tap()
+                                    player.play(songs: shelf.songs, startAt: index)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        CoverImage(url: song.coverURL, song: song,
+                                                   size: 108, cornerRadius: 16)
+                                        Text(song.name)
+                                            .font(BeansFont.appFont(12, .medium))
+                                            .foregroundStyle(Color.beansLabel)
+                                            .lineLimit(1)
+                                            .frame(width: 108, alignment: .leading)
+                                        Text(song.artists)
+                                            .font(BeansFont.appFont(11))
+                                            .foregroundStyle(Color.beansComment)
+                                            .lineLimit(1)
+                                            .frame(width: 108, alignment: .leading)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    .beansCompatScrollClipDisabled()
+                }
+            }
+
+            if !qqRadioStations.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !isNativeClean {
+                        SectionHeader(title: "电台")
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 12) {
+                            ForEach(qqRadioStations.prefix(20)) { station in
+                                Button {
+                                    BeansHaptics.tap()
+                                    startQQRadio(station)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        CoverImage(url: station.coverURL,
+                                                   size: 108, cornerRadius: 16)
+                                        Text(station.name)
+                                            .font(BeansFont.appFont(12, .medium))
+                                            .foregroundStyle(Color.beansLabel)
+                                            .lineLimit(1)
+                                            .frame(width: 108, alignment: .leading)
+                                        Text("QQ电台 · 点开播放")
+                                            .font(BeansFont.appFont(11))
+                                            .foregroundStyle(Color.beansComment)
+                                            .lineLimit(1)
+                                            .frame(width: 108, alignment: .leading)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    .beansCompatScrollClipDisabled()
+                }
+            }
+        }
+        .task { await loadHomeDiscoveryShelves() }
+    }
+
+    private func loadHomeDiscoveryShelves() async {
+        guard !homeShelvesLoaded else { return }
+        homeShelvesLoaded = true
+        async let hot = try? KugouMusicAPI.shared.cardSongs(.hot, limit: 30)
+        async let forYou = try? KugouMusicAPI.shared.cardSongs(.forYou, limit: 30)
+        async let fresh = try? KugouMusicAPI.shared.homeNewSongs(limit: 30)
+        async let gems = try? KugouMusicAPI.shared.cardSongs(.hiddenGems, limit: 30)
+        async let encounter = try? BodianMusicAPI.shared.encounterSongs(limit: 30)
+        async let radios = try? QQMusicAPI.shared.radioStations()
+        let (hotSongs, forYouSongs, freshSongs, gemSongs, encounterSongs, stations) =
+            await (hot, forYou, fresh, gems, encounter, radios)
+        let shelves: [HomeDiscoveryShelf] = [
+            HomeDiscoveryShelf(title: "近期热播", songs: hotSongs ?? []),
+            HomeDiscoveryShelf(title: "专属好歌", songs: forYouSongs ?? []),
+            HomeDiscoveryShelf(title: "新歌速递", songs: freshSongs ?? []),
+            HomeDiscoveryShelf(title: "小众宝藏", songs: gemSongs ?? []),
+            HomeDiscoveryShelf(title: "偶遇心动单曲", songs: encounterSongs ?? []),
+        ].filter { !$0.songs.isEmpty }
+        homeShelves = shelves
+        qqRadioStations = stations ?? []
+        BeansLogger.shared.log(
+            "首页栏目加载：\(shelves.map(\.title).joined(separator: "/")) 电台\(qqRadioStations.count)个",
+            level: .info)
+    }
+
+    private func startQQRadio(_ station: QQMusicAPI.QQRadioStation) {
+        let key = "qqRadio-\(station.id)"
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = key
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            let songs = (try? await QQMusicAPI.shared.radioSongs(id: station.id)) ?? []
+            if songs.isEmpty {
+                ToastCenter.shared.show("\(station.name)暂时没有内容")
+            } else {
+                player.play(songs: songs, startAt: 0)
+                ToastCenter.shared.show("已开启\(station.name)")
+            }
         }
     }
 

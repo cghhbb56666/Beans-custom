@@ -2948,8 +2948,15 @@ final class PlayerManager: NSObject, ObservableObject {
             default:
                 raw = nil
             }
+            // 本平台没歌词时跨平台找同名歌词兜底，锁屏和播放页一致。
+            let resolvedRaw: String?
+            if let raw, !raw.isEmpty, LyricParser.parse(raw).contains(where: { !$0.text.isEmpty }) {
+                resolvedRaw = raw
+            } else {
+                resolvedRaw = await CrossPlatformLyricFallback.lyric(for: song)
+            }
             guard let self, self.lockLyricSongKey == song.identityKey,
-                  let raw, !raw.isEmpty else { return }
+                  let raw = resolvedRaw, !raw.isEmpty else { return }
             await MainActor.run {
                 guard self.lockLyricSongKey == song.identityKey else { return }
                 self.lockLyricLines = LyricParser.parse(raw).filter { !$0.text.isEmpty }
