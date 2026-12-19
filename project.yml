@@ -29,6 +29,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.beans.app
+        PRODUCT_NAME: Beans
         DEAD_CODE_STRIPPING: YES
         DEPLOYMENT_POSTPROCESSING: YES
         STRIP_INSTALLED_PRODUCT: YES
@@ -87,7 +88,8 @@ targets:
       - BeansLiveActivityShared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.beans.app.liveactivity
+        PRODUCT_BUNDLE_IDENTIFIER: com.beans.app.liveactivity        PRODUCT_NAME: BeansLiveActivity
+
         MARKETING_VERSION: "2.0.3"
         CURRENT_PROJECT_VERSION: "27"
         SKIP_INSTALL: YES
@@ -112,6 +114,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.beans.app.cilicili
+        PRODUCT_NAME: CiliCiliKit
         DEAD_CODE_STRIPPING: YES
         DEPLOYMENT_POSTPROCESSING: YES
         STRIP_INSTALLED_PRODUCT: YES
