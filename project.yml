@@ -88,7 +88,8 @@ targets:
       - BeansLiveActivityShared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.beans.app.liveactivity        PRODUCT_NAME: BeansLiveActivity
+        PRODUCT_BUNDLE_IDENTIFIER: com.beans.app.liveactivity
+        PRODUCT_NAME: BeansLiveActivity
 
         MARKETING_VERSION: "2.0.3"
         CURRENT_PROJECT_VERSION: "27"
