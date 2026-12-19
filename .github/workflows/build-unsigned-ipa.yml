@@ -50,6 +50,9 @@ jobs:
           xcrun swiftc Beans/BilibiliProtocol.swift Beans/BilibiliNativeRequestPolicy.swift scripts/check-bilibili-protocol.swift -o /tmp/beans-bilibili-checks
           /tmp/beans-bilibili-checks
 
+      - name: Ensure Metal toolchain
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
       - name: Build (unsigned)
         run: |
           set -o pipefail
