@@ -1052,7 +1052,7 @@ struct DiscoverView: View {
                     SectionHeader(title: "专属精选推荐")
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 14) {
+                    HStack(spacing: 14) {
                         aggregateRoamingCard
                         neteaseRecommendationCard(
                             title: "网易云漫游",
@@ -1130,8 +1130,11 @@ struct DiscoverView: View {
                 if !isNativeClean {
                     SectionHeader(title: "每日推荐")
                 }
+                // 用 HStack 不用 LazyHStack：这一行在首屏下方，懒加载时横向
+                // 内容宽度会被量成只有一屏，左右滑不动（2026-12-20 用户反馈；
+                // 首屏顶部的漫游行量得对、能滑）。卡片大小不变。
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 14) {
+                    HStack(spacing: 14) {
                         neteaseRecommendationCard(
                             title: "网易云每日",
                             subtitle: "每天 6:00 更新",
@@ -1234,7 +1237,7 @@ struct DiscoverView: View {
                         SectionHeader(title: shelf.title)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 12) {
+                        HStack(spacing: 12) {
                             ForEach(Array(shelf.songs.prefix(20).enumerated()),
                                     id: \.element.identityKey) { index, song in
                                 Button {
@@ -1271,7 +1274,7 @@ struct DiscoverView: View {
                         SectionHeader(title: "电台")
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 12) {
+                        HStack(spacing: 12) {
                             ForEach(qqRadioStations.prefix(20)) { station in
                                 Button {
                                     BeansHaptics.tap()
