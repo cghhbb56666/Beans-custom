@@ -1013,6 +1013,11 @@ final class PlayerManager: NSObject, ObservableObject {
                             enableUnblock: enableUnblock
                         )
                     }
+                    if urlString == nil, resolvedThirdParty == nil,
+                       let hash = song.kugouHash, !hash.isEmpty {
+                        // Soda 酷狗解析线（无损封顶）：官方与音源都拿不到才兜底。
+                        urlString = await PublicMasterLines.kugouLosslessURL(hash: hash)
+                    }
                 } else if song.source == .qq, let mid = song.qqMid {
                     // build34：官方登录态 vkey 与 QQ 公开线(RS01 母带档)并行探测。
                     // 官方 RS01 优先；官方只拿到低档时用公开线母带，不降音质。
@@ -1066,6 +1071,11 @@ final class PlayerManager: NSObject, ObservableObject {
                             strict: strictUnlock
                         )
                     }
+                    if urlString == nil, resolvedThirdParty == nil,
+                       let trackID = song.qishuiID, !trackID.isEmpty {
+                        // Soda 汽水 seo 线（high 封顶，只认完整时长）：最后兜底。
+                        urlString = await PublicMasterLines.qishuiSeoURL(trackID: trackID)
+                    }
                 } else if song.source == .bodian {
                     do {
                         urlString = (try await BodianMusicAPI.shared.playbackURL(for: song, quality: quality))?.absoluteString
@@ -1078,6 +1088,23 @@ final class PlayerManager: NSObject, ObservableObject {
                             quality: thirdPartyQuality,
                             strict: strictUnlock
                         )
+                    }
+                } else if song.source == .kuwo || song.source == .migu {
+                    resolvedThirdParty = await resolveThirdParty(
+                        song: song,
+                        quality: thirdPartyQuality,
+                        strict: strictUnlock
+                    )
+                    if resolvedThirdParty == nil {
+                        // Soda 酷我解析线 / 咪咕官方线：音源拿不到才兜底。
+                        if song.source == .kuwo {
+                            urlString = await PublicMasterLines.kuwoLosslessURL(id: song.id)
+                        } else if let copyrightID = song.miguCopyrightId, !copyrightID.isEmpty {
+                            urlString = await PublicMasterLines.miguURL(
+                                copyrightID: copyrightID,
+                                contentID: nil
+                            )
+                        }
                     }
                 } else {
                     resolvedThirdParty = await resolveThirdParty(
