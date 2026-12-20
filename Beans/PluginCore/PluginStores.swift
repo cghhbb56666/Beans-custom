@@ -138,7 +138,7 @@ final class PluginSecrets: @unchecked Sendable {
     /// An old platform keychain item, when this plugin was handed it.
     func legacy(_ key: String) throws -> String? {
         guard legacyKeys.contains(key) else { throw Failure.undeclared(key) }
-        return ProviderCredentialDefaults.shared.string(forKey: key)
+        return UserDefaults.standard.string(forKey: key)
     }
 
     /// Removes every slot (clear data / uninstall). Old platform items stay.

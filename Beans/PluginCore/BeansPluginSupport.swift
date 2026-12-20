@@ -75,3 +75,13 @@ final class FilePicker: NSObject, UIDocumentPickerDelegate {
         finish(.failure(NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)))
     }
 }
+
+/// 脚本拼的地址常带未转义空格/中文，URL(string:) 会拒（源自 Coda LX 运行时）。
+enum BeansPluginURL {
+    static func url(_ address: String) -> URL? {
+        let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet(charactersIn: "%:/?#[]@!$&'()*+,;=-._~").union(.init(charactersIn: "A"..."Z"))
+            .union(.init(charactersIn: "a"..."z")).union(.init(charactersIn: "0"..."9"))
+        return text.addingPercentEncoding(withAllowedCharacters: allowed).flatMap(URL.init(string:))
+    }
+}

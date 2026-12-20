@@ -810,7 +810,7 @@ final class PluginRuntime: @unchecked Sendable {
 
     private func netRequest(_ options: JSValue?) throws -> URLRequest {
         let options = options?.toDictionary() as? [String: Any] ?? [:]
-        guard let address = options["url"] as? String, let url = LXScriptRuntime.url(address),
+        guard let address = options["url"] as? String, let url = BeansPluginURL.url(address),
               let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), let host = url.host else {
             throw HostFailure("invalid-argument", "Invalid URL")
         }
@@ -943,7 +943,7 @@ final class PluginRuntime: @unchecked Sendable {
     static func parseURL(_ text: String, base: String?) -> [String: Any]? {
         let resolved: URL?
         if let base, let baseURL = URL(string: base) { resolved = URL(string: text, relativeTo: baseURL)?.absoluteURL }
-        else { resolved = URL(string: text) ?? LXScriptRuntime.url(text) }
+        else { resolved = URL(string: text) ?? BeansPluginURL.url(text) }
         guard let url = resolved, let scheme = url.scheme, let components = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
         let path = components.percentEncodedPath
         return [
