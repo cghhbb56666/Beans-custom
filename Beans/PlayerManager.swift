@@ -1090,11 +1090,15 @@ final class PlayerManager: NSObject, ObservableObject {
                         )
                     }
                 } else if song.source == .kuwo || song.source == .migu {
-                    resolvedThirdParty = await resolveThirdParty(
-                        song: song,
-                        quality: thirdPartyQuality,
-                        strict: strictUnlock
-                    )
+                    // 没启用第三方音源时别白等解析，直接走解析线，
+                    // 免得酷我漫游加载半天还播不了（2026-12-20 用户反馈）。
+                    if enableUnblock {
+                        resolvedThirdParty = await resolveThirdParty(
+                            song: song,
+                            quality: thirdPartyQuality,
+                            strict: strictUnlock
+                        )
+                    }
                     if resolvedThirdParty == nil {
                         // Soda 酷我解析线 / 咪咕官方线：音源拿不到才兜底。
                         if song.source == .kuwo {
@@ -1106,10 +1110,53 @@ final class PlayerManager: NSObject, ObservableObject {
                             )
                         }
                     }
+                    if urlString == nil, resolvedThirdParty == nil,
+                       let matched = await matchNetEaseSong(
+                           name: song.name,
+                           artists: song.artists,
+                           durationMS: Int(song.duration * 1000),
+                           strict: strictUnlock
+                       ) {
+                        // 最后兜底：网易云同名歌官方最高音质播，
+                        // 不再重试三遍干等。
+                        BeansLogger.shared.log(
+                            "酷我/咪咕取流失败，匹配网易云同名歌：\(song.name) -> \(matched.id)",
+                            level: .info)
+                        (urlString, resolvedThirdParty) = await neteaseResolve(
+                            song: matched,
+                            quality: quality,
+                            thirdPartyQuality: thirdPartyQuality,
+                            enableUnblock: enableUnblock,
+                            strict: strictUnlock
+                        )
+                    }
                 } else {
                     resolvedThirdParty = await resolveThirdParty(
                         song: song,
                         quality: thirdPartyQuality,
+                        strict: strictUnlock
+                    )
+                }
+                if urlString == nil, resolvedThirdParty == nil,
+                   song.source != .netease, song.source != .bilibili,
+                   song.source != .webdav,
+                   let matched = await matchNetEaseSong(
+                       name: song.name,
+                       artists: song.artists,
+                       durationMS: Int(song.duration * 1000),
+                       strict: strictUnlock
+                   ) {
+                    // 全平台最后兜底（2026-12-20 用户反馈部分播放不了）：
+                    // 本平台官方最高音质和音源都拿不到时，匹配网易云
+                    // 同名歌官方播，总比直接播放失败强。
+                    BeansLogger.shared.log(
+                        "本平台取流失败，匹配网易云同名歌：\(song.name)（\(song.source)）-> \(matched.id)",
+                        level: .info)
+                    (urlString, resolvedThirdParty) = await neteaseResolve(
+                        song: matched,
+                        quality: quality,
+                        thirdPartyQuality: thirdPartyQuality,
+                        enableUnblock: enableUnblock,
                         strict: strictUnlock
                     )
                 }

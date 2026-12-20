@@ -1575,7 +1575,10 @@ struct DiscoverView: View {
         recommendationActionLoading = "kuwoFM"
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
-            let songs = await kuwoRoamingSongs()
+            // 取歌加超时，慢就提示，不让按钮一直转圈干等。
+            let songs = await roamingBucket(timeoutSeconds: 6) {
+                await kuwoRoamingSongs()
+            }
             if songs.isEmpty {
                 ToastCenter.shared.show("酷我漫游暂时没有推荐")
             } else {
