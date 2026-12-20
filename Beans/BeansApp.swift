@@ -72,6 +72,7 @@ struct BeansApp: App {
                     .zIndex(100)
                 }
             }
+            .modifier(PluginInterfaceHost())
             .background(BeansScrollFadeProbe())
             .environment(\.locale, Locale(identifier: languageRaw))
             .onReceive(NotificationCenter.default.publisher(for: .beansEasterEggRequested)) { _ in
@@ -81,6 +82,7 @@ struct BeansApp: App {
                 }
             }
             .onAppear {
+                PluginPlatformRegistry.shared.loadIfNeeded()
                 BeansCarPlayCoordinator.shared.configure(player: player)
                 BilibiliCiliCiliBridge.shared.configure(player: player)
                 BilibiliAppearanceBridge.shared.start()

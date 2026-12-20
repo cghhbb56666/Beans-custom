@@ -3,33 +3,23 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// 平台插件页（2026-12-20 用户截图要求，仿 Coda「插件」页）：
-/// 已安装列表 + 安装插件（从文件安装 / 从网址安装 / 插件源）。
-/// 注意：这是平台插件，不是音源插件；多余的音源插件入口已删
-/// （2026-12-20 用户要求），已导入音源数据不动、播放链路不受影响。
-/// Beans 内置平台直接启用；导入的 .codaplugin 先存本地，
-/// 插件运行时（先酷我、再 Apple Music，不加 Spotify）为下一大批，
-/// 导入的插件在运行时接通前标注「已导入」，不假装已启用。
+/// 平台插件页（2026-12-20 照 Coda 插件体系搬）：
+/// 只留插件一套列表——内置平台与已装插件合并去重，一个平台一行；
+/// 装插件自动带出对应平台，点行即登录（内置平台走原有登录页、
+/// 登录态不丢，插件平台走插件 auth 登录），卸载后平台消失。
+/// Spotify 不加。
 struct PlatformPluginSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var imported: [ImportedPlatformPlugin] = []
+    @EnvironmentObject private var theme: ThemeStore
+    @EnvironmentObject private var auth: AuthStore
+    @ObservedObject private var registry = PluginPlatformRegistry.shared
     @State private var showFilePicker = false
     @State private var showURLInstall = false
     @State private var installURLText = ""
     @State private var showSource = false
     @State private var statusText: String?
-
-    /// Beans 已原生接入并启用的平台；酷我目前只有搜索/热门，
-    /// Apple Music、咪咕、映匣靠平台插件运行时接入（下一大批）。
-    private let builtInPlatforms: [(name: String, detail: String)] = [
-        ("波点音乐", "波点音乐 · Beans 内置 · 启用"),
-        ("酷狗音乐", "酷狗音乐 · Beans 内置 · 启用"),
-        ("酷我音乐", "酷我音乐 · Beans 内置搜索/热门 · 启用"),
-        ("汽水音乐", "汽水音乐 · Beans 内置 · 启用"),
-        ("网易云音乐", "网易云音乐 · Beans 内置 · 启用"),
-        ("QQ 音乐", "QQ 音乐 · Beans 内置 · 启用"),
-        ("哔哩哔哩", "哔哩哔哩 · Beans 内置 · 启用"),
-    ]
+    @State private var loginPlatformID: String?
+    @State private var uninstallPluginID: String?
 
     var body: some View {
         NavigationView {
@@ -43,23 +33,9 @@ struct PlatformPluginSheet: View {
 
                     sectionTitle("已安装")
                     card {
-                        ForEach(Array(builtInPlatforms.enumerated()), id: \.element.name) { index, platform in
-                            pluginRow(
-                                name: platform.name,
-                                detail: platform.detail,
-                                enabled: true
-                            )
-                            if index < builtInPlatforms.count - 1 || !imported.isEmpty {
-                                divider
-                            }
-                        }
-                        ForEach(Array(imported.enumerated()), id: \.element.id) { index, plugin in
-                            pluginRow(
-                                name: plugin.name,
-                                detail: "平台插件 · 已导入，运行时接通后启用",
-                                enabled: false
-                            )
-                            if index < imported.count - 1 {
+                        ForEach(Array(registry.platforms.enumerated()), id: \.element.id) { index, platform in
+                            platformRow(platform)
+                            if index < registry.platforms.count - 1 {
                                 divider
                             }
                         }
@@ -95,7 +71,10 @@ struct PlatformPluginSheet: View {
             }
         }
         .navigationViewStyle(.stack)
-        .onAppear { reloadImported() }
+        .onAppear {
+            registry.loadIfNeeded()
+            Task { await registry.reload() }
+        }
         .fullScreenCover(isPresented: $showFilePicker) {
             PlatformPluginDocumentPicker(
                 onPick: { url in
@@ -115,10 +94,111 @@ struct PlatformPluginSheet: View {
         }
         .sheet(isPresented: $showSource) {
             PlatformPluginSourceSheet { name in
-                statusText = "已导入平台插件：\(name)"
-                reloadImported()
+                statusText = "已安装平台插件：\(name)，平台已出现在列表里，点它登录"
+                Task { await registry.reload() }
             }
         }
+        .sheet(item: Binding(
+            get: { loginPlatformID.map { LoginTarget(id: $0) } },
+            set: { loginPlatformID = $0?.id }
+        )) { target in
+            loginSheet(for: target.id)
+        }
+        .confirmationDialog("卸载这个插件？对应平台和登录入口会消失。",
+                            isPresented: Binding(
+                                get: { uninstallPluginID != nil },
+                                set: { if !$0 { uninstallPluginID = nil } }
+                            ), titleVisibility: .visible) {
+            Button("卸载", role: .destructive) {
+                if let uninstallPluginID {
+                    registry.uninstall(pluginID: uninstallPluginID)
+                    statusText = "已卸载"
+                }
+                uninstallPluginID = nil
+            }
+            Button("取消", role: .cancel) { uninstallPluginID = nil }
+        }
+    }
+
+    private struct LoginTarget: Identifiable { let id: String }
+
+    @ViewBuilder
+    private func loginSheet(for platformID: String) -> some View {
+        switch platformID {
+        case "netease":
+            LoginView().environmentObject(auth).environmentObject(theme)
+        case "qq":
+            QQLoginSheet().environmentObject(theme)
+        case "kugou":
+            KugouLoginSheet().environmentObject(theme)
+        case "qishui":
+            QishuiLoginSheet().environmentObject(theme)
+        case "bilibili":
+            BilibiliLoginSheet().environmentObject(theme)
+        case "bodian":
+            BodianLoginSheet().environmentObject(theme)
+        default:
+            PluginLoginSheet(platformID: platformID)
+        }
+    }
+
+    private func detail(for platform: PluginPlatformRegistry.Platform) -> String {
+        var parts: [String] = []
+        if platform.isBuiltIn, platform.pluginID == nil {
+            parts.append("Beans 内置")
+        } else if let version = platform.pluginVersion {
+            parts.append(platform.isBuiltIn ? "内置 + 插件 \(version)" : "插件 \(version)")
+        }
+        if let nickname = platform.pluginNickname {
+            parts.append("已登录：\(nickname)")
+        } else if let error = platform.runtimeError {
+            parts.append("启动失败：\(error)")
+        } else if platform.pluginID != nil, !platform.isBuiltIn, !platform.runtimeReady {
+            parts.append("正在启动…")
+        }
+        parts.append(platform.enabled ? "启用" : "已停用")
+        return parts.joined(separator: " · ")
+    }
+
+    private func platformRow(_ platform: PluginPlatformRegistry.Platform) -> some View {
+        HStack(spacing: 12) {
+            Circle()
+                .fill(platform.enabled ? Color.green : Color.beansComment.opacity(0.5))
+                .frame(width: 9, height: 9)
+            Button {
+                BeansHaptics.tap()
+                loginPlatformID = platform.id
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(platform.name)
+                        .font(BeansFont.appFont(16, .medium))
+                        .foregroundStyle(Color.beansLabel)
+                    Text(detail(for: platform))
+                        .font(BeansFont.appFont(12))
+                        .foregroundStyle(Color.beansComment)
+                        .lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Toggle("", isOn: Binding(
+                get: { platform.enabled },
+                set: { registry.setEnabled($0, platformID: platform.id) }
+            ))
+            .labelsHidden()
+            if let pluginID = platform.pluginID {
+                Button {
+                    uninstallPluginID = pluginID
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.red.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 13)
     }
 
     private func sectionTitle(_ title: String) -> some View {
@@ -138,24 +218,6 @@ struct PlatformPluginSheet: View {
 
     private var divider: some View {
         Divider().overlay(Color.beansComment.opacity(0.15))
-    }
-
-    private func pluginRow(name: String, detail: String, enabled: Bool) -> some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(enabled ? Color.green : Color.beansComment.opacity(0.5))
-                .frame(width: 9, height: 9)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(name)
-                    .font(BeansFont.appFont(16, .medium))
-                    .foregroundStyle(Color.beansLabel)
-                Text(detail)
-                    .font(BeansFont.appFont(12))
-                    .foregroundStyle(Color.beansComment)
-            }
-            Spacer()
-        }
-        .padding(.vertical, 13)
     }
 
     private func installRow(icon: String, title: String, chevron: Bool = false,
@@ -185,15 +247,11 @@ struct PlatformPluginSheet: View {
         .buttonStyle(GlassPressButtonStyle(scale: 0.98))
     }
 
-    private func reloadImported() {
-        imported = PlatformPluginStore.importedPlugins()
-    }
-
     private func importPluginFile(_ url: URL) {
         do {
             let name = try PlatformPluginStore.importFile(at: url)
-            statusText = "已导入平台插件：\(name)"
-            reloadImported()
+            statusText = "已安装平台插件：\(name)，平台已出现在列表里，点它登录"
+            Task { await registry.reload() }
         } catch {
             statusText = "导入失败：\(error.localizedDescription)"
         }
@@ -209,8 +267,8 @@ struct PlatformPluginSheet: View {
         Task { @MainActor in
             do {
                 let name = try await PlatformPluginStore.install(from: url)
-                statusText = "已导入平台插件：\(name)"
-                reloadImported()
+                statusText = "已安装平台插件：\(name)，平台已出现在列表里，点它登录"
+                await registry.reload()
             } catch {
                 statusText = "下载失败：\(error.localizedDescription)"
             }

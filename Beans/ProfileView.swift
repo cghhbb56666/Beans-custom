@@ -1528,6 +1528,8 @@ struct CommunityQRSheet: View {
 
 // MARK: - 统一账号登录面板（网易云 + QQ 音乐整合）
 
+private struct PluginLoginTarget: Identifiable { let id: String }
+
 struct AccountHubSheet: View {
     @EnvironmentObject private var theme: ThemeStore
     @EnvironmentObject private var auth: AuthStore
@@ -1537,9 +1539,11 @@ struct AccountHubSheet: View {
     @ObservedObject private var bilibiliAuth = BilibiliAuth.shared
     @ObservedObject private var bodianAuth = BodianMusicAPI.shared
     @ObservedObject private var platformPrefs = PlatformPreferenceStore.shared
+    @ObservedObject private var pluginRegistry = PluginPlatformRegistry.shared
     @AppStorage("beans.language") private var languageRaw = AppLanguage.chinese.rawValue
     @Environment(\.dismiss) private var dismiss
 
+    @State private var pluginLoginID: String?
     @State private var showNeteaseLogin = false
     @State private var showQQLogin = false
     @State private var showKugouLogin = false
@@ -1575,13 +1579,11 @@ struct AccountHubSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         SectionHeader(title: "账号")
-                        if platformPrefs.isEnabled(SearchProvider.netease) { neteaseCard }
-                        if platformPrefs.isEnabled(SearchProvider.qq) { qqCard }
-                        if platformPrefs.isEnabled(SearchProvider.kugou) { kugouCard }
-                        if platformPrefs.isEnabled(SearchProvider.qishui) { qishuiCard }
-                        if platformPrefs.isEnabled(SearchProvider.bodian) { bodianCard }
-                        if platformPrefs.isEnabled(SearchProvider.bilibili) {
-                            bilibiliCard
+                        // 只留插件一套列表（2026-12-20 照 Coda 搬）：装了哪个
+                        // 平台插件，这里自动出现对应平台+登录入口；内置平台
+                        // 合并去重，已登录账号登录态原地保留不用重登。
+                        ForEach(pluginRegistry.platforms.filter(\.enabled)) { platform in
+                            accountCard(for: platform)
                         }
                     }
                     .padding(16)
@@ -1618,6 +1620,16 @@ struct AccountHubSheet: View {
         }
         .sheet(isPresented: $showBodianLogin) {
             BodianLoginSheet().environmentObject(theme)
+        }
+        .sheet(item: Binding(
+            get: { pluginLoginID.map { PluginLoginTarget(id: $0) } },
+            set: { pluginLoginID = $0?.id }
+        )) { target in
+            PluginLoginSheet(platformID: target.id)
+        }
+        .onAppear {
+            pluginRegistry.loadIfNeeded()
+            Task { await pluginRegistry.reload() }
         }
         .confirmationDialog("退出网易云登录？", isPresented: $confirmNeteaseLogout, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) {
@@ -1665,6 +1677,68 @@ struct AccountHubSheet: View {
             }
             Button("取消", role: .cancel) {}
         }
+    }
+
+    @ViewBuilder
+    private func accountCard(for platform: PluginPlatformRegistry.Platform) -> some View {
+        switch platform.id {
+        case "netease": neteaseCard
+        case "qq": qqCard
+        case "kugou": kugouCard
+        case "qishui": qishuiCard
+        case "bodian": bodianCard
+        case "bilibili": bilibiliCard
+        default: pluginCard(platform)
+        }
+    }
+
+    /// 插件带来的平台（Apple Music / 酷我 / 咪咕等）：点开插件登录。
+    private func pluginCard(_ platform: PluginPlatformRegistry.Platform) -> some View {
+        Button {
+            BeansHaptics.tap()
+            pluginLoginID = platform.id
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(LinearGradient(colors: [Color(red: 0.98, green: 0.45, blue: 0.20), Color(red: 0.85, green: 0.25, blue: 0.45)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 48, height: 48)
+                    Text(String(platform.shortName.prefix(1)))
+                        .font(BeansFont.appFont(20, .bold))
+                        .foregroundStyle(.white)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(platform.name)
+                        .font(BeansFont.appFont(15, .semibold))
+                        .foregroundStyle(Color.beansLabel)
+                    Text(pluginCardDetail(platform))
+                        .font(BeansFont.appFont(12))
+                        .foregroundStyle(Color.beansComment)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer()
+                Text(platform.hasPluginSession ? "已登录" : "登录")
+                    .font(BeansFont.appFont(13, .medium))
+                    .foregroundStyle(platform.hasPluginSession ? Color.beansComment : Color.beansAmber)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background { BeansSurface(shape: Capsule()) }
+            }
+            .padding(14)
+            .background { BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
+    }
+
+    private func pluginCardDetail(_ platform: PluginPlatformRegistry.Platform) -> String {
+        if let nickname = platform.pluginNickname { return nickname }
+        if platform.pluginID == nil {
+            return platform.id == "kuwo" ? "未登录 · 装酷我插件后可登录" : "未登录"
+        }
+        if let error = platform.runtimeError { return "插件启动失败：\(error)" }
+        return platform.runtimeReady ? "未登录 · 点开登录" : "插件正在启动…"
     }
 
     /// 网易云账号卡片
@@ -2463,6 +2537,7 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showPlatformPlugins) {
             PlatformPluginSheet()
+                .environmentObject(auth)
                 .environmentObject(theme)
         }
         .sheet(isPresented: $showAccountHub) {
