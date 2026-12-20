@@ -110,6 +110,20 @@ final class PlatformPreferenceStore: ObservableObject {
         objectWillChange.send()
     }
 
+    /// 「平台显示」页长按拖动排序（2026-12-20 用户问「这个平台可以调顺序不」）
+    func moveProvider(rawValue: String, to targetRawValue: String) {
+        guard rawValue != targetRawValue,
+              let from = orderedRaw.firstIndex(of: rawValue),
+              let to = orderedRaw.firstIndex(of: targetRawValue) else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            orderedRaw.move(fromOffsets: IndexSet(integer: from),
+                            toOffset: to > from ? to + 1 : to)
+        }
+        normalizeOrder()
+        saveOrder()
+        objectWillChange.send()
+    }
+
     private func normalize() {
         let allowed = Set(SearchProvider.allCases.map(\.rawValue))
         selectedRaw = selectedRaw.intersection(allowed)
@@ -185,6 +199,9 @@ struct PlatformPreferencePicker: View {
                         Image(systemName: store.isEnabled(provider) ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(store.isEnabled(provider) ? Color.beansAmber : Color.beansComment)
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color.beansComment.opacity(0.55))
                     }
                     .padding(12)
                     .background {
@@ -200,7 +217,19 @@ struct PlatformPreferencePicker: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .draggable(provider.rawValue)
+                .dropDestination(for: String.self) { items, _ in
+                    guard let raw = items.first else { return false }
+                    store.moveProvider(rawValue: raw, to: provider.rawValue)
+                    BeansHaptics.select()
+                    return true
+                }
             }
+            Text("点选显示 / 隐藏，长按拖动可调顺序")
+                .font(BeansFont.appFont(11))
+                .foregroundStyle(Color.beansComment)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 2)
         }
     }
 }
