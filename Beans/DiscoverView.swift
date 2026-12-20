@@ -431,33 +431,30 @@ struct DiscoverView: View {
     }
 
     private var bilibiliHeader: some View {
-        HStack(spacing: 10) {
-            platformCircleButton
-            Spacer(minLength: 4)
-            homeProfileButton
-        }
-        .padding(.top, 8)
+        // 平台切换圆标与头像已去掉（2026-12-20 用户要求），此栏不再占位。
+        EmptyView()
     }
 
-    /// 顶部栏（2.0.3 样式）：左上角圆形平台图标点按切换平台，右上角头像；下方为问候区。
+    /// 顶部栏：平台切换圆标与右上角头像已按用户要求去掉（2026-12-20，全平台同页后无用）；
+    /// 只剩可选的排序/刷新按钮，两者都隐藏时整行不占位。下方为问候区。
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                platformCircleButton
-                Spacer()
-                if !homeHeaderHideSort {
-                    GlassIconButton(systemName: "arrow.up.arrow.down") {
-                        BeansHaptics.tap()
-                        showSectionSort = true
+            if !homeHeaderHideSort || !homeHeaderHideRefresh {
+                HStack(alignment: .center, spacing: 10) {
+                    Spacer()
+                    if !homeHeaderHideSort {
+                        GlassIconButton(systemName: "arrow.up.arrow.down") {
+                            BeansHaptics.tap()
+                            showSectionSort = true
+                        }
+                    }
+                    if !homeHeaderHideRefresh {
+                        GlassIconButton(systemName: "arrow.clockwise") {
+                            BeansHaptics.tap()
+                            Task { await load(force: true) }
+                        }
                     }
                 }
-                if !homeHeaderHideRefresh {
-                    GlassIconButton(systemName: "arrow.clockwise") {
-                        BeansHaptics.tap()
-                        Task { await load(force: true) }
-                    }
-                }
-                homeProfileButton
             }
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 6) {
