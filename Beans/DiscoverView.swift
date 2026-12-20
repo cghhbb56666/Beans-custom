@@ -1244,8 +1244,10 @@ struct DiscoverView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 14) {
                         // 卡片顺序与「我的→平台显示」拖动顺序同步
-                        // （2026-12-20 用户要求）；隐藏的平台卡片不显示。
-                        ForEach(homeProviders) { provider in
+                        // （2026-12-20 用户要求）；隐藏的平台卡片也显示
+                        // （同日用户追加「隐藏的也显示出来吧」），
+                        // 只按顺序排、不按显示/隐藏过滤。
+                        ForEach(platformPrefs.orderedSearchProviders) { provider in
                             platformRecommendationCards(provider)
                         }
                         neteaseRecommendationCard(
