@@ -94,7 +94,8 @@ return best.song
 /// 去掉括号里的版本说明和标点空格再比歌名（“（越南鼓版）”这类尾巴不挡匹配）。
 private static func normalized(_ text: String) -> String {
 var value = text.lowercased()
-for pair in [("(", ")"), ("（", "）"), ("[", "]"), ("")] {
+let pairs: [(String, String)] = [("(", ")"), ("（", "）"), ("[", "]"), ("【", "】")]
+for pair in pairs {
 while let open = value.range(of: pair.0),
 let close = value.range(of: pair.1, range: open.upperBound..<value.endIndex) {
 value.removeSubrange(open.lowerBound..<close.upperBound)
