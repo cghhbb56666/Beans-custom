@@ -16,8 +16,41 @@ private enum DiscoverRoute: Hashable {
 /// 首页听歌模式下方的一个栏目货架（同 Coda）。
 private struct HomeDiscoveryShelf: Identifiable {
     let title: String
+    let provider: SearchProvider
     let songs: [Song]
     var id: String { title }
+}
+
+/// 栏目头前的平台标（同 Coda AggregateSectionHeader：平台图标 + 栏目标题）。
+private struct HomeShelfPlatformMark: View {
+    let provider: SearchProvider
+
+    private var imageName: String {
+        switch provider {
+        case .netease: return "BrandNetease"
+        case .qq: return "BrandQQ"
+        case .kugou: return "BrandKugou"
+        case .qishui: return "BrandQishui"
+        case .bilibili: return "BrandBilibili"
+        case .bodian: return ""
+        }
+    }
+
+    var body: some View {
+        if imageName.isEmpty {
+            Image(systemName: provider.icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 24, height: 24)
+                .background(provider.tint, in: Circle())
+        } else {
+            Image(imageName)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 24, height: 24)
+                .clipShape(Circle())
+        }
+    }
 }
 
 /// 聚合漫游单平台竞速门：工作和超时谁先到谁恢复 continuation，
@@ -79,8 +112,10 @@ struct DiscoverView: View {
     /// 主页板块顺序（每日推荐 / 排行榜，可自定义）
     @State private var homeOrder = SectionOrderStore.load(SectionOrderStore.homeKey, defaults: SectionOrderStore.homeDefaults)
 
-    /// 主页只保留每日推荐和排行榜；歌单广场位于独立底栏页面。
-    private var availableSections: [String] { SectionOrderStore.homeDefaults }
+    /// 主页下方同 Coda：大卡 + 聚合漫游 + 听歌模式 + 各平台栏目货架
+    /// （都在 dailySection 内）；Beans 原来的单平台排行榜/新碟上架/歌手
+    /// 不再挂在首页尾巴上（2026-12-20 用户要求首页下面和 Coda 一样）。
+    private var availableSections: [String] { ["每日推荐"] }
     /// 首页数据源：记住上次选择，下次打开仍保持该平台（默认哔哩哔哩）
     @AppStorage("beans.homeSource") private var homeSourceRaw = SearchProvider.bilibili.rawValue
     /// 每日推荐的旧版横向歌曲卡样式，默认使用新版推荐卡片。
@@ -1382,40 +1417,53 @@ struct DiscoverView: View {
 
     // MARK: - 听歌模式下方栏目（同 Coda 首页货架）
 
-    /// 近期热播/专属好歌/新歌速递/小众宝藏（酷狗卡片）、偶遇心动单曲（波点）、
-    /// 电台（QQ）。哪栏拉不到就不显示哪栏，不拿假内容占位；点歌直接播整栏。
+    /// 近期热播/专属好歌/新歌速递/小众宝藏（酷狗）、偶遇心动单曲（波点）、
+    /// 电台（QQ）。样式同 Coda：栏头带平台标，歌曲三行一列横向滑
+    /// （Coda MusicTrackPanel horizontalRowLimit 3），电台是封面货架。
+    /// 哪栏拉不到就不显示哪栏，不拿假内容占位；点歌直接播整栏。
     @ViewBuilder
     private var homeDiscoveryShelves: some View {
         VStack(alignment: .leading, spacing: 26) {
             ForEach(homeShelves) { shelf in
                 VStack(alignment: .leading, spacing: 14) {
-                    if !isNativeClean {
+                    HStack(spacing: 8) {
+                        HomeShelfPlatformMark(provider: shelf.provider)
                         SectionHeader(title: shelf.title)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
-                            ForEach(Array(shelf.songs.prefix(20).enumerated()),
-                                    id: \.element.identityKey) { index, song in
-                                Button {
-                                    BeansHaptics.tap()
-                                    player.play(songs: shelf.songs, startAt: index)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        CoverImage(url: song.coverURL, song: song,
-                                                   size: 108, cornerRadius: 16)
-                                        Text(song.name)
-                                            .font(BeansFont.appFont(12, .medium))
-                                            .foregroundStyle(Color.beansLabel)
-                                            .lineLimit(1)
-                                            .frame(width: 108, alignment: .leading)
-                                        Text(song.artists)
-                                            .font(BeansFont.appFont(11))
-                                            .foregroundStyle(Color.beansComment)
-                                            .lineLimit(1)
-                                            .frame(width: 108, alignment: .leading)
+                        HStack(alignment: .top, spacing: 18) {
+                            ForEach(Array(stride(from: 0,
+                                                 to: min(shelf.songs.count, 30),
+                                                 by: 3)), id: \.self) { columnStart in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ForEach(Array(shelf.songs[columnStart..<min(columnStart + 3, shelf.songs.count)].enumerated()),
+                                            id: \.element.identityKey) { offset, song in
+                                        Button {
+                                            BeansHaptics.tap()
+                                            player.play(songs: shelf.songs,
+                                                        startAt: columnStart + offset)
+                                        } label: {
+                                            HStack(spacing: 10) {
+                                                CoverImage(url: song.coverURL, song: song,
+                                                           size: 48, cornerRadius: 10)
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text(song.name)
+                                                        .font(BeansFont.appFont(14, .medium))
+                                                        .foregroundStyle(Color.beansLabel)
+                                                        .lineLimit(1)
+                                                    Text(song.artists)
+                                                        .font(BeansFont.appFont(12))
+                                                        .foregroundStyle(Color.beansComment)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer(minLength: 0)
+                                            }
+                                            .frame(width: 292, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
                                     }
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                         .padding(.vertical, 3)
@@ -1426,7 +1474,8 @@ struct DiscoverView: View {
 
             if !qqRadioStations.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
-                    if !isNativeClean {
+                    HStack(spacing: 8) {
+                        HomeShelfPlatformMark(provider: .qq)
                         SectionHeader(title: "电台")
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1475,11 +1524,11 @@ struct DiscoverView: View {
         let (hotSongs, forYouSongs, freshSongs, gemSongs, encounterSongs, stations) =
             await (hot, forYou, fresh, gems, encounter, radios)
         let shelves: [HomeDiscoveryShelf] = [
-            HomeDiscoveryShelf(title: "近期热播", songs: hotSongs ?? []),
-            HomeDiscoveryShelf(title: "专属好歌", songs: forYouSongs ?? []),
-            HomeDiscoveryShelf(title: "新歌速递", songs: freshSongs ?? []),
-            HomeDiscoveryShelf(title: "小众宝藏", songs: gemSongs ?? []),
-            HomeDiscoveryShelf(title: "偶遇心动单曲", songs: encounterSongs ?? []),
+            HomeDiscoveryShelf(title: "近期热播", provider: .kugou, songs: hotSongs ?? []),
+            HomeDiscoveryShelf(title: "专属好歌", provider: .kugou, songs: forYouSongs ?? []),
+            HomeDiscoveryShelf(title: "新歌速递", provider: .kugou, songs: freshSongs ?? []),
+            HomeDiscoveryShelf(title: "小众宝藏", provider: .kugou, songs: gemSongs ?? []),
+            HomeDiscoveryShelf(title: "偶遇心动单曲", provider: .bodian, songs: encounterSongs ?? []),
         ].filter { !$0.songs.isEmpty }
         homeShelves = shelves
         qqRadioStations = stations ?? []
