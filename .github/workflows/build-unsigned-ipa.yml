@@ -13,11 +13,7 @@ permissions:
 
 jobs:
   build-ipa:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15-intel, macos-26-intel]
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -115,7 +111,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Beans-build-diagnostics-${{ matrix.runner }}
+          name: Beans-build-diagnostics
           path: |
             xcodebuild.log
             bilibili-tests.log
@@ -149,13 +145,13 @@ jobs:
       - name: Upload corresponding source
         uses: actions/upload-artifact@v4
         with:
-          name: Beans-CiliCili-source-${{ matrix.runner }}
+          name: Beans-CiliCili-source
           path: Beans-CiliCili-source.zip
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Beans-unsigned-ipa-${{ matrix.runner }}
+          name: Beans-unsigned-ipa
           path: Beans-unsigned.ipa
 
 
