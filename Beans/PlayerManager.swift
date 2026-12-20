@@ -993,6 +993,17 @@ final class PlayerManager: NSObject, ObservableObject {
                         bilibiliErrorMessage = error.localizedDescription
                         BeansLogger.shared.log("B站播放解析失败：\(song.bilibiliID ?? "unknown")｜\(error.localizedDescription)", level: .warn)
                     }
+                } else if song.id < 0 {
+                    // Apple Music 等插件平台占位负 id：不管音源偏好如何，
+                    // 都先匹配网易云同名歌再播（build44，用户反馈
+                    // build42 applemusic 还是播放不了）。
+                    (urlString, resolvedThirdParty) = await neteaseResolve(
+                        song: song,
+                        quality: quality,
+                        thirdPartyQuality: thirdPartyQuality,
+                        enableUnblock: true,
+                        strict: strictUnlock
+                    )
                 } else if sourcePreference == .thirdParty {
                     resolvedThirdParty = await resolveThirdParty(
                         song: song,
@@ -1261,38 +1272,41 @@ final class PlayerManager: NSObject, ObservableObject {
         // 此前只靠第三方音源兜底，没启用音源时必然播放失败
         // （2026-12-20 用户反馈 applemusic 播放不了）。
         if song.id < 0 {
-            if let matched = await matchNetEaseSong(
+            // 候选逐个试：第一首匹配上但取不到流（试听/灰色）时
+            // 继续试下一首，不要一首失败就整首播放失败。
+            let candidates = await matchNetEaseSongs(
                 name: song.name,
                 artists: song.artists,
                 durationMS: Int(song.duration * 1000),
                 strict: strict
-            ) {
+            )
+            for matched in candidates.prefix(4) {
                 BeansLogger.shared.log(
                     "插件平台歌曲匹配网易云：\(song.name) -> \(matched.name)（\(matched.id)）",
                     level: .info)
-                return await neteaseResolve(
+                let result = await neteaseResolve(
                     song: matched,
                     quality: quality,
                     thirdPartyQuality: thirdPartyQuality,
                     enableUnblock: enableUnblock,
                     strict: strict
                 )
+                if result.0 != nil || result.1 != nil { return result }
             }
             BeansLogger.shared.log(
-                "插件平台歌曲在网易云没匹配到：\(song.name) / \(song.artists)",
+                "插件平台歌曲网易云候选都取不到流：\(song.name) / \(song.artists) 候选\(candidates.count)首",
                 level: .warn)
-            if enableUnblock {
-                let resolved = await UnblockService.resolve(
-                    name: song.name,
-                    artists: song.artists,
-                    neteaseID: 0,
-                    songSource: .netease,
-                    quality: thirdPartyQuality,
-                    strict: strict
-                )
-                return (nil, resolved)
-            }
-            return (nil, nil)
+            // 插件歌本平台没有可直放的流，音源兜底不能再被
+            // enableUnblock 挡住，否则必然播放失败。
+            let resolved = await UnblockService.resolve(
+                name: song.name,
+                artists: song.artists,
+                neteaseID: candidates.first?.id ?? 0,
+                songSource: .netease,
+                quality: thirdPartyQuality,
+                strict: strict
+            )
+            return (nil, resolved)
         }
         var urlString: String?
         var resolved: UnblockService.Resolved?
@@ -1410,29 +1424,76 @@ final class PlayerManager: NSObject, ObservableObject {
 
     /// 在网易云按 歌名+歌手 匹配同名歌曲（QQ vkey 失败时的免费播放兜底）
     private func matchNetEaseSong(name: String, artists: String, durationMS: Int, strict: Bool = false) async -> Song? {
-        let keyword = ([name, artists].filter { !$0.isEmpty }).joined(separator: " ")
-        guard !keyword.isEmpty,
-              let results = try? await NetEaseAPI.shared.search(keyword: keyword, limit: 8),
-              !results.isEmpty else { return nil }
-        let target = Double(durationMS) / 1000.0
-        let artistTokens = artists.lowercased().split(whereSeparator: { $0 == " " || $0 == "/" || $0 == "&" }).map(String.init)
-        // 优先：歌手匹配 + 时长接近（兼容 Jay Chou 别名）
-        if let hit = results.first(where: { song in
-            let durOK = abs(song.duration - target) < 12
-            let songArtists = song.artists.lowercased()
-            let artistOK = artistTokens.contains { !$0.isEmpty && songArtists.contains($0) }
-                || (songArtists.contains("周杰伦") && artists.lowercased().contains("jay chou"))
-            return durOK && artistOK
-        }) { return hit }
-        // 严格模式（周杰伦等版权歌手）：找不到原唱直接放弃，绝不返回翻唱
-        if strict { return nil }
-        // 其次：仅时长接近（必须足够接近才用，避免张冠李戴）
-        if let hit = results.min(by: { abs($0.duration - target) < abs($1.duration - target) }),
-           abs(hit.duration - target) < 20 {
-            return hit
+        await matchNetEaseSongs(name: name, artists: artists, durationMS: durationMS, strict: strict).first
+    }
+
+    /// 匹配候选列表（按可信度排序）。build44 放宽：插件歌时长可能
+    /// 缺失（0）或与网易云版本差几十秒，旧版只认时长接近会整批
+    /// 匹配不到（用户反馈 applemusic 还是播放不了）；现在歌名
+    /// 规范化相等 + 歌手对上即可，时长只作排序参考。
+    private func matchNetEaseSongs(name: String, artists: String, durationMS: Int, strict: Bool = false) async -> [Song] {
+        func normalized(_ text: String) -> String {
+            var t = text.lowercased()
+            for suffix in ["（", "(", "[", "【"] {
+                if let range = t.range(of: suffix) { t = String(t[..<range.lowerBound]) }
+            }
+            return t.filter { $0.isLetter || $0.isNumber }
         }
-        // 找不到可靠匹配：宁可播放失败，也不播放错误歌曲
-        return nil
+        let targetName = normalized(name)
+        guard !targetName.isEmpty else { return [] }
+        var results: [Song] = []
+        let keyword = ([name, artists].filter { !$0.isEmpty }).joined(separator: " ")
+        if !keyword.isEmpty,
+           let found = try? await NetEaseAPI.shared.search(keyword: keyword, limit: 20) {
+            results = found
+        }
+        if results.isEmpty,
+           let found = try? await NetEaseAPI.shared.search(keyword: name, limit: 20) {
+            results = found
+        }
+        guard !results.isEmpty else { return [] }
+        let target = Double(durationMS) / 1000.0
+        let artistTokens = artists.lowercased()
+            .split(whereSeparator: { $0 == " " || $0 == "/" || $0 == "&" || $0 == "," || $0 == "、" })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        func score(_ song: Song) -> Int? {
+            let songName = normalized(song.name)
+            var value = 0
+            if songName == targetName {
+                value += 100
+            } else if songName.contains(targetName) || targetName.contains(songName) {
+                value += 40
+            } else {
+                return nil
+            }
+            let songArtists = song.artists.lowercased()
+            let artistOK = artistTokens.contains { songArtists.contains($0) }
+                || (songArtists.contains("周杰伦") && artists.lowercased().contains("jay chou"))
+            if artistOK {
+                value += 50
+            } else if strict {
+                return nil
+            }
+            if target > 0 {
+                let diff = abs(song.duration - target)
+                if diff < 5 { value += 30 }
+                else if diff < 12 { value += 20 }
+                else if diff < 30 { value += 10 }
+                else if !artistOK { return nil }
+            }
+            // 歌名只是包含关系又对不上歌手：不可靠，宁可不要。
+            if value < 100 && !artistOK { return nil }
+            return value
+        }
+        var seen = Set<Int>()
+        return results
+            .compactMap { song -> (Song, Int)? in
+                guard let value = score(song), seen.insert(song.id).inserted else { return nil }
+                return (song, value)
+            }
+            .sorted { $0.1 > $1.1 }
+            .map { $0.0 }
     }
 
     /// 仅在高音质地址已经交给 AVPlayer 但实际无法打开时回退标准音质。
