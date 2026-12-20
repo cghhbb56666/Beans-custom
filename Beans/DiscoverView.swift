@@ -1266,11 +1266,13 @@ struct DiscoverView: View {
                     .padding(.vertical, 3)
                     .frame(height: 338)
                 }
-                .beansCompatScrollClipDisabled()
+                // 不用 scrollClipDisabled：溢出到横条区域的阴影/内容会抢点击，
+                // 聚合漫游横条点了没反应（2026-12-20 用户反馈连提示都没有）。
                 .padding(.trailing, isNativeClean ? -24 : 0)
             }
 
             aggregateRoamingBar
+                .zIndex(1)
 
             qishuiRecommendationCards(includeAggregateAndDaily: false)
 
@@ -1892,9 +1894,16 @@ struct DiscoverView: View {
             .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
         .buttonStyle(.plain)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .allowsHitTesting(true)
+        // 兜底点击：Button 的 action 若被上方横滑 ScrollView 的溢出命中区
+        // 吞掉，这个手势仍能触发；startAggregateRoaming 有加载守卫，
+        // 两个都触发也只开启一次。加载中再点也有提示，不用 .disabled 锁死
+        // （2026-12-20 用户反馈点下去连「正在开启」提示都没有）。
+        .simultaneousGesture(
+            TapGesture().onEnded { startAggregateRoaming() }
+        )
         .accessibilityLabel("跨平台聚合漫游，点开直接播放")
-        // 不用 .disabled 锁死：加载中再点也要有提示，免得看着像点不动
-        // （2026-12-20 build36/37 用户反馈聚合漫游还是点不动）。
     }
 
     /// 波点漫游：登录了用私人漫游，没登录/拉不到就用波点首页推荐兜底，
@@ -1997,6 +2006,10 @@ struct DiscoverView: View {
     /// 每平台 6 秒超时跳过，按平台轮流交错、歌名+歌手去重，凑满 60 首直接播放。
     /// 点下立刻给提示；音质走各平台原有取流逻辑，不降音质。
     private func startAggregateRoaming() {
+        // 点下立刻震动+提示+记日志，先于任何守卫，用户能确认点到了
+        // （2026-12-20 用户反馈点下去连「正在开启」提示都没有）。
+        BeansHaptics.tap()
+        BeansLogger.shared.log("聚合漫游横条被点击 loading=\(aggregateRoamingLoading)", level: .info)
         guard !aggregateRoamingLoading else {
             ToastCenter.shared.show("聚合漫游正在开启…", duration: 4)
             return
