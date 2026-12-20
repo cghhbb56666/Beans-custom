@@ -194,9 +194,7 @@ struct DiscoverView: View {
     private var homeProviders: [SearchProvider] { platformPrefs.enabledSearchProviders }
     /// 首页大卡平台顺序：与「平台显示」/插件页同一份统一顺序。
     private var homeCardPlatformIDs: [String] {
-        let existing = pluginRegistry.platforms.isEmpty
-            ? SearchProvider.allCases.map(\.pluginPlatformID) + ["kuwo"]
-            : pluginRegistry.platforms.map(\.id)
+        let existing = pluginRegistry.platforms.filter(\.enabled).map(\.id)
         return platformPrefs.orderedPlatformIDs(existing: existing)
     }
     /// 首页数据源：网易云 / QQ音乐（与搜索页同一控件样式）
@@ -1484,10 +1482,18 @@ struct DiscoverView: View {
                 .padding(.trailing, isNativeClean ? -24 : 0)
             }
 
+            if homeCardPlatformIDs.isEmpty {
+                Text("还没有安装平台插件：到「我的 → 插件 → 插件源」安装网易云/QQ/酷狗/汽水等插件，装好这里就会出现对应平台，再点插件登录。")
+                    .font(BeansFont.appFont(14))
+                    .foregroundStyle(Color.beansComment)
+                    .padding(16)
+            }
             aggregateRoamingBar
                 .zIndex(1)
 
-            qishuiRecommendationCards(includeAggregateAndDaily: false)
+            if pluginRegistry.platforms.contains(where: { $0.id == "qishui" && $0.enabled }) {
+                qishuiRecommendationCards(includeAggregateAndDaily: false)
+            }
 
             homeDiscoveryShelves
         }
@@ -1688,87 +1694,10 @@ struct DiscoverView: View {
         guard signature != homeShelvesSignature else { return }
         homeShelvesSignature = signature
         pluginRegistry.loadIfNeeded()
-        // 全部并行拉，慢的平台不拖住其它栏目；拉不到的栏目不显示。
-        async let neteaseHome = try? NetEaseAPI.shared.homeDiscovery()
-        async let neteaseAlbums = try? NetEaseAPI.shared.newAlbums(limit: 20)
-        async let neteaseArtists = try? NetEaseAPI.shared.topArtists(limit: 20)
-        async let qqTrending = try? QQMusicAPI.shared.recommendSongs(limit: 30)
-        async let qqFresh = try? QQMusicAPI.shared.homeNewSongs(limit: 30)
-        async let qqPlaylists = try? QQMusicAPI.shared.hotPlaylists(limit: 20)
-        async let qqAlbums = try? QQMusicAPI.shared.newAlbums(limit: 20)
-        async let qqArtists = try? QQMusicAPI.shared.topArtists(limit: 20)
-        async let qqRadios = try? QQMusicAPI.shared.radioStations()
-        async let kgHot = try? KugouMusicAPI.shared.cardSongs(.hot, limit: 30)
-        async let kgForYou = try? KugouMusicAPI.shared.cardSongs(.forYou, limit: 30)
-        async let kgFresh = try? KugouMusicAPI.shared.homeNewSongs(limit: 30)
-        async let kgGems = try? KugouMusicAPI.shared.cardSongs(.hiddenGems, limit: 30)
-        async let kgPlaylists = try? KugouMusicAPI.shared.recommendPlaylists(limit: 20)
-        async let kgAlbums = try? KugouMusicAPI.shared.newAlbums(limit: 20)
-        async let kgArtists = try? KugouMusicAPI.shared.topArtists(limit: 20)
-        async let bodianHome = BodianMusicAPI.shared.homeModules()
-        async let qishuiRadios = try? QishuiMusicAPI.shared.radioStations()
-        async let qishuiPlaylists = try? QishuiMusicAPI.shared.recommendedPlaylists(limit: 20)
-        async let bilibiliRecommended = try? BilibiliAPI.shared.recommendedSongs(limit: 30)
-        async let bilibiliPopular = try? BilibiliAPI.shared.popularVideos(page: 1)
-        async let bilibiliPlaylists = try? BilibiliAPI.shared.recommendedPlaylists(limit: 20)
+        // build48 全插件：首页栏目只来自已装插件的 coda.home@1，
+        // 内置栏目已删；没装插件的平台不出现。
         async let pluginShelves = pluginRegistry.homeShelves()
-
-        let netease = await neteaseHome
-        let bodian = await bodianHome
-        func shelf(_ title: String, _ provider: SearchProvider,
-                   _ kind: HomeDiscoveryShelf.Kind) -> HomeDiscoveryShelf {
-            HomeDiscoveryShelf(title: title, platformID: provider.pluginPlatformID,
-                               platformName: provider.rawValue,
-                               provider: provider, kind: kind)
-        }
         var byPlatform: [String: [HomeDiscoveryShelf]] = [:]
-        byPlatform["netease"] = [
-            shelf("近期热播", .netease, .songs(netease?.trending ?? [])),
-            shelf("分地区热门", .netease, .songs(netease?.regional ?? [])),
-            shelf("推荐歌单", .netease, .playlists(netease?.playlists ?? [])),
-            shelf("新碟上架", .netease, .albums(await neteaseAlbums ?? [])),
-            shelf("热门歌手", .netease, .artists(await neteaseArtists ?? [])),
-        ]
-        byPlatform["qq"] = [
-            shelf("近期热播", .qq, .songs(await qqTrending ?? [])),
-            shelf("新歌速递", .qq, .songs(await qqFresh ?? [])),
-            shelf("推荐歌单", .qq, .playlists(await qqPlaylists ?? [])),
-            shelf("新碟上架", .qq, .albums(await qqAlbums ?? [])),
-            shelf("热门歌手", .qq, .artists(await qqArtists ?? [])),
-        ]
-        byPlatform["kugou"] = [
-            shelf("近期热播", .kugou, .songs(await kgHot ?? [])),
-            shelf("专属好歌", .kugou, .songs(await kgForYou ?? [])),
-            shelf("新歌速递", .kugou, .songs(await kgFresh ?? [])),
-            shelf("小众宝藏", .kugou, .songs(await kgGems ?? [])),
-            shelf("推荐歌单", .kugou, .playlists(await kgPlaylists ?? [])),
-            shelf("新碟上架", .kugou, .albums(await kgAlbums ?? [])),
-            shelf("热门歌手", .kugou, .artists(await kgArtists ?? [])),
-        ]
-        byPlatform["bodian"] = [
-            shelf("偶遇心动单曲", .bodian, .songs(bodian.encounter)),
-            shelf("心动收藏相似推荐", .bodian, .songs(bodian.similar)),
-            shelf("个性化歌单", .bodian, .playlists(bodian.personalPlaylists)),
-            shelf("宝藏歌单库", .bodian, .playlists(bodian.treasurePlaylists)),
-            shelf("你的主题歌单", .bodian, .playlists(bodian.themePlaylists)),
-        ]
-        byPlatform["qishui"] = [
-            shelf("推荐歌单", .qishui, .playlists(await qishuiPlaylists ?? [])),
-        ]
-        // 哔哩哔哩原生栏目（此前漏加，插件侧又跳过原生平台，整栏落空，
-        // 2026-12-21 用户反馈没有推荐内容）。热门与哔哩推荐去重，
-        // 推荐走热门兜底时热门栏自动不显示，不重复两栏一样。
-        let biliRecommended = await bilibiliRecommended ?? []
-        let biliRecommendedKeys = Set(biliRecommended.map(\.identityKey))
-        let biliPopularResult = await bilibiliPopular
-        let biliPopular = (biliPopularResult?.videos.map(\.song) ?? [])
-            .filter { BilibiliAPI.isMusicLength($0)
-                && !biliRecommendedKeys.contains($0.identityKey) }
-        byPlatform["bilibili"] = [
-            shelf("哔哩推荐", .bilibili, .songs(biliRecommended)),
-            shelf("热门推荐", .bilibili, .songs(biliPopular)),
-            shelf("推荐歌单", .bilibili, .playlists(await bilibiliPlaylists ?? [])),
-        ]
         for pluginShelf in await pluginShelves {
             let kind: HomeDiscoveryShelf.Kind = pluginShelf.songs.isEmpty
                 ? .pluginPlaylists(pluginShelf.playlists)
@@ -1787,8 +1716,8 @@ struct DiscoverView: View {
             + byPlatform.keys.filter { !order.contains($0) }.sorted()
         homeShelves = orderedIDs.flatMap { byPlatform[$0] ?? [] }
             .filter { !$0.isEmpty }
-        qqRadioStations = await qqRadios ?? []
-        qishuiRadioStations = await qishuiRadios ?? []
+        qqRadioStations = []
+        qishuiRadioStations = []
         BeansLogger.shared.log(
             "首页栏目加载：\(homeShelves.map { "\($0.platformName)·\($0.title)" }.joined(separator: "/")) QQ电台\(qqRadioStations.count)个 汽水电台\(qishuiRadioStations.count)个",
             level: .info)

@@ -48,15 +48,19 @@ final class PlatformPreferenceStore: ObservableObject {
     }
 
     var enabledSearchProviders: [SearchProvider] {
-        let list = orderedSearchProviders.filter { selectedRaw.contains($0.rawValue) }
-        return list.isEmpty ? [.netease] : list
+        // build48 全插件：没装对应插件的平台不出现（内置已删）。
+        let installed = Set(PluginPlatformRegistry.shared.platforms
+            .filter(\.enabled).map(\.id))
+        return orderedSearchProviders.filter {
+            selectedRaw.contains($0.rawValue) && installed.contains($0.pluginPlatformID)
+        }
     }
 
     var enabledLibraryProviders: [LibraryProvider] {
         let providers = enabledSearchProviders.filter { $0 != .qishui && $0 != .bodian }.compactMap { provider in
             LibraryProvider(rawValue: provider.rawValue)
         }
-        return providers.isEmpty ? [.netease] : providers
+        return providers
     }
 
     var summaryText: String {
@@ -263,16 +267,7 @@ struct PlatformPreferencePicker: View {
 
     /// 插件注册表还没加载完时先用内置全集占位，不出现空白/只有部分。
     private var displayedPlatforms: [PluginPlatformRegistry.Platform] {
-        let platforms = registry.platforms.isEmpty
-            ? PluginPlatformRegistry.builtInPlatforms.map { builtIn in
-                PluginPlatformRegistry.Platform(
-                    id: builtIn.id, name: builtIn.name, shortName: builtIn.short,
-                    isBuiltIn: true, pluginID: nil, pluginVersion: nil,
-                    enabled: true, runtimeReady: true, runtimeError: nil,
-                    pluginNickname: nil
-                )
-            }
-            : registry.platforms
+        let platforms = registry.platforms
         let ids = store.orderedPlatformIDs(existing: platforms.map(\.id))
         return ids.compactMap { id in platforms.first { $0.id == id } }
     }

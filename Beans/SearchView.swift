@@ -147,6 +147,20 @@ private enum SearchCatalogProvider: String, CaseIterable, Identifiable, Hashable
         }
     }
 
+    var pluginID: String? {
+        switch self {
+        case .aggregate: return nil
+        case .netease: return "netease"
+        case .qq: return "qq"
+        case .kugou: return "kugou"
+        case .kuwo: return "kuwo"
+        case .migu: return "migu"
+        case .qishui: return "qishui"
+        case .bilibili: return "bilibili"
+        case .bodian: return "bodian"
+        }
+    }
+
     var songSource: SongSource? {
         switch self {
         case .aggregate: return nil
@@ -286,7 +300,15 @@ struct SearchView: View {
     @State private var provider: SearchCatalogProvider = .aggregate
     /// 搜索平台是页面内状态；保留进入搜索前的首页平台，避免搜索筛选意外影响首页。
     @State private var homeSourceSnapshot = UserDefaults.standard.string(forKey: "beans.homeSource") ?? SearchProvider.netease.rawValue
-    private var searchProviders: [SearchCatalogProvider] { SearchCatalogProvider.allCases }
+    @ObservedObject private var pluginRegistry = PluginPlatformRegistry.shared
+    private var searchProviders: [SearchCatalogProvider] {
+        // build48 全插件：只搜已装插件的平台。
+        let installed = Set(pluginRegistry.platforms.filter(\.enabled).map(\.id))
+        return SearchCatalogProvider.allCases.filter {
+            $0 == .aggregate ? !installed.isEmpty
+                : ($0.pluginID.map(installed.contains) ?? false)
+        }
+    }
     /// 已加载热门搜索的 provider（避免切 tab 反复加载）
     @State private var hotLoadedProvider: SearchCatalogProvider?
     @State private var resultType: SearchResultType = .all

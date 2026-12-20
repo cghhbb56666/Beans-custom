@@ -984,7 +984,11 @@ final class PlayerManager: NSObject, ObservableObject {
                 qqOfficialBR = nil
                 attemptedQQOfficialBRs = []
                 guard generation == self.loadGeneration else { return }
-                if song.source == .bilibili {
+                if PluginPlatformRegistry.pluginSongItems[song.identityKey] != nil,
+                   let pluginURL = await PluginPlatformRegistry.shared.pluginPlaybackURL(for: song) {
+                    // build48 全插件：插件歌曲先走插件 getAudioSource 取流。
+                    urlString = pluginURL.absoluteString
+                } else if song.source == .bilibili {
                     do {
                         bilibiliURLs = try await BilibiliAPI.shared.playbackURLs(for: song, quality: quality)
                         urlString = bilibiliURLs.first?.absoluteString

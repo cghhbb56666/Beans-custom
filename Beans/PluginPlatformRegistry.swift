@@ -33,15 +33,9 @@ final class PluginPlatformRegistry: ObservableObject {
     }
 
     /// 内置平台：顺序与「平台显示」一致由调用方排，这里只给全集。
-    static let builtInPlatforms: [(id: String, name: String, short: String)] = [
-        ("netease", "网易云音乐", "网易云"),
-        ("qq", "QQ 音乐", "QQ"),
-        ("kugou", "酷狗音乐", "酷狗"),
-        ("qishui", "汽水音乐", "汽水"),
-        ("bodian", "波点音乐", "波点"),
-        ("bilibili", "哔哩哔哩", "B站"),
-        ("kuwo", "酷我音乐", "酷我"),
-    ]
+    /// build48 方案1（用户两次回「1」拍板）：内置平台全删，
+    /// 平台只来自已安装插件，没装插件就没有这个平台。
+    static let builtInPlatforms: [(id: String, name: String, short: String)] = []
     static var builtInIDs: Set<String> { Set(builtInPlatforms.map(\.id)) }
 
     @Published private(set) var platforms: [Platform] = []
@@ -130,54 +124,21 @@ final class PluginPlatformRegistry: ObservableObject {
 
     private func rebuildPlatforms() {
         var byID: [String: Platform] = [:]
-        // 内置平台先占位（登录态在原生 Auth 里，原地保留）
-        for builtIn in Self.builtInPlatforms {
-            byID[builtIn.id] = Platform(
-                id: builtIn.id, name: builtIn.name, shortName: builtIn.short,
-                isBuiltIn: true, pluginID: nil, pluginVersion: nil,
-                enabled: !disabledIDs.contains(builtIn.id),
-                runtimeReady: true, runtimeError: nil,
-                pluginNickname: nil
-            )
-        }
-        // 插件平台合并进来：同 id 只留一条（插件信息补上），新平台新增一条
         for manifest in manifests.values.sorted(by: { $0.id < $1.id }) {
             for source in manifest.sources where source.id != "spotify" {
                 let ready = runtimes[manifest.id]?.sourceRegistrations[source.id] != nil
-                let nickname = account(for: source.id)?.nickname
-                if var existing = byID[source.id] {
-                    existing = Platform(
-                        id: existing.id, name: source.name.localized,
-                        shortName: source.shortName?.localized ?? existing.shortName,
-                        isBuiltIn: existing.isBuiltIn,
-                        pluginID: manifest.id, pluginVersion: manifest.version,
-                        enabled: existing.enabled,
-                        runtimeReady: existing.isBuiltIn ? true : ready,
-                        runtimeError: existing.runtimeError,
-                        pluginNickname: nickname
-                    )
-                    byID[source.id] = existing
-                } else {
-                    byID[source.id] = Platform(
-                        id: source.id, name: source.name.localized,
-                        shortName: source.shortName?.localized ?? source.name.localized,
-                        isBuiltIn: false,
-                        pluginID: manifest.id, pluginVersion: manifest.version,
-                        enabled: !disabledIDs.contains(source.id),
-                        runtimeReady: ready, runtimeError: nil,
-                        pluginNickname: nickname
-                    )
-                }
+                byID[source.id] = Platform(
+                    id: source.id, name: source.name.localized,
+                    shortName: source.shortName?.localized ?? source.name.localized,
+                    isBuiltIn: false,
+                    pluginID: manifest.id, pluginVersion: manifest.version,
+                    enabled: !disabledIDs.contains(source.id),
+                    runtimeReady: ready, runtimeError: nil,
+                    pluginNickname: account(for: source.id)?.nickname
+                )
             }
         }
-        // 内置按原顺序在前，插件新增平台按名字排在后
-        let builtInOrder = Self.builtInPlatforms.map(\.id)
-        platforms = byID.values.sorted {
-            let a = builtInOrder.firstIndex(of: $0.id) ?? Int.max
-            let b = builtInOrder.firstIndex(of: $1.id) ?? Int.max
-            if a != b { return a < b }
-            return $0.name < $1.name
-        }
+        platforms = byID.values.sorted { $0.name < $1.name }
     }
 
     private func startRuntime(_ manifest: PluginManifest) async {
@@ -242,7 +203,7 @@ final class PluginPlatformRegistry: ObservableObject {
         runtimes[pluginID]?.stop()
         runtimes[pluginID] = nil
         if let manifest = manifests[pluginID] {
-            for source in manifest.sources where !Self.builtInIDs.contains(source.id) {
+            for source in manifest.sources {
                 clearAccount(for: source.id)
             }
         }
@@ -454,6 +415,9 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 插件歌曲 -> Beans Song。酷我/咪咕 id 是数字、Beans 原生取流认，
     /// 直接用原 id+来源；Apple Music 等受 DRM/无原生取流的用负数 id，
     /// 靠播放器跨平台匹配在其它平台找同一首播（build42/44 已接）。
+    /// 插件歌曲原始条目（播放时交回插件 getAudioSource 取流）。
+    static var pluginSongItems: [String: (platformID: String, item: JSONValue)] = [:]
+
     static func pluginSong(_ item: JSONValue, platformID: String) -> Song? {
         guard let title = item["title"]?.string, !title.isEmpty else { return nil }
         let artists = (item["artists"]?.array ?? [])
@@ -465,19 +429,53 @@ final class PluginPlatformRegistry: ObservableObject {
             .flatMap(URL.init(string:))
         let duration = (item["durationMs"]?.double ?? 0) / 1000
         let rawID = item["id"]?.string ?? ""
-        if platformID == "kuwo" || platformID == "migu",
-           let number = Int(rawID), number > 0 {
-            return Song(id: number, name: title, artists: artists, album: album,
-                        coverURL: cover, duration: duration,
-                        source: platformID == "kuwo" ? .kuwo : .migu)
-        }
+        let source = SongSource(rawValue: platformID)
         var hash = 5381
         for byte in (platformID + rawID + title).utf8 {
             hash = ((hash << 5) &+ hash) &+ Int(byte)
         }
-        return Song(id: -abs(hash % 2_000_000_000) - 1, name: title,
-                    artists: artists, album: album, coverURL: cover,
-                    duration: duration, source: .netease)
+        let numericID = Int(rawID).flatMap { $0 > 0 ? $0 : nil }
+        let song = Song(
+            id: numericID ?? (-abs(hash % 2_000_000_000) - 1),
+            name: title, artists: artists, album: album,
+            coverURL: cover, duration: duration,
+            source: source ?? .netease,
+            qqMid: platformID == "qq" ? rawID : nil,
+            kugouHash: platformID == "kugou" ? (item["hash"]?.string ?? rawID) : nil,
+            qishuiID: platformID == "qishui" ? rawID : nil,
+            bilibiliID: platformID == "bilibili" ? rawID : nil,
+            bodianID: platformID == "bodian" ? rawID : nil
+        )
+        pluginSongItems[song.identityKey] = (platformID, item)
+        return song
+    }
+
+    /// 插件取流（playback.audio@1.getAudioSource，最高档优先）。
+    /// 插件拿不到时返回 nil，播放器再走原有兜底匹配。
+    func pluginPlaybackURL(for song: Song) async -> URL? {
+        guard let entry = Self.pluginSongItems[song.identityKey],
+              let platform = platform(id: entry.platformID), platform.enabled,
+              registration(for: platform)?.has("playback.audio@1", "getAudioSource") == true,
+              let runtime = runtime(for: platform)
+        else { return nil }
+        let declared = (registration(for: platform)?
+            .value("playback.audio@1", "qualities")?.array ?? [])
+            .compactMap(\.string)
+        let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
+                     "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
+        let level = order.first { declared.contains($0) } ?? "master"
+        guard let value = try? await runtime.invoke(
+            source: platform.id, capability: "playback.audio@1",
+            member: "getAudioSource", [entry.item, .string(level)],
+            timeout: 20)
+        else { return nil }
+        let text = value["url"]?.string ?? value["address"]?.string
+            ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string
+            ?? value.string
+        guard let text, let url = URL(string: text),
+              url.scheme?.hasPrefix("http") == true else { return nil }
+        BeansLogger.shared.log("插件取流：\(platform.id) \(level) \(song.name)", level: .info)
+        return url
     }
 
     /// 插件平台推荐歌曲（recommendations@1，如 Apple Music 首页卡）。
@@ -546,11 +544,10 @@ final class PluginPlatformRegistry: ObservableObject {
     /// Apple Music/咪咕等新装平台自动出栏目。Spotify 不加。
     func homeShelves(onlyPlatformID: String? = nil) async -> [PluginHomeShelf] {
         await ensureReady()
-        let nativeCovered: Set<String> = ["netease", "qq", "kugou", "qishui", "bodian", "bilibili"]
         var shelves: [PluginHomeShelf] = []
         for platform in platforms
         where platform.enabled && platform.pluginID != nil
-            && !nativeCovered.contains(platform.id) && platform.id != "spotify"
+            && platform.id != "spotify"
             && (onlyPlatformID == nil || onlyPlatformID == platform.id) {
             var platformShelves: [PluginHomeShelf] = []
             if let registration = registration(for: platform),

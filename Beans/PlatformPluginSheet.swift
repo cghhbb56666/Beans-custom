@@ -45,6 +45,11 @@ struct PlatformPluginSheet: View {
                     }
 
                     sectionTitle("已安装")
+                    if orderedPlatforms.isEmpty {
+                        Text("还没装平台插件，点下面「插件源」安装。")
+                            .font(BeansFont.appFont(13))
+                            .foregroundStyle(Color.beansComment)
+                    }
                     card {
                         ForEach(Array(orderedPlatforms.enumerated()), id: \.element.id) { index, platform in
                             platformRow(platform)
@@ -54,7 +59,7 @@ struct PlatformPluginSheet: View {
                         }
                     }
 
-                    Text("卸载平台：长按装了插件的那一行，点「卸载插件」。内置平台不能卸载，不想显示就关掉它右边的开关。")
+                    Text("卸载平台：长按那一行点「卸载插件」，对应平台和登录入口会消失。没有内置平台，要哪个平台就从插件源装哪个插件。")
                         .font(BeansFont.appFont(12))
                         .foregroundStyle(Color.beansComment)
 
@@ -156,44 +161,11 @@ struct PlatformPluginSheet: View {
 
     @ViewBuilder
     private func loginSheet(for platformID: String) -> some View {
-        switch platformID {
-        case "netease":
-            LoginView().environmentObject(auth).environmentObject(theme)
-        case "qq":
-            QQLoginSheet().environmentObject(theme)
-        case "kugou":
-            KugouLoginSheet().environmentObject(theme)
-        case "qishui":
-            QishuiLoginSheet().environmentObject(theme)
-        case "bilibili":
-            BilibiliLoginSheet().environmentObject(theme)
-        case "bodian":
-            BodianLoginSheet().environmentObject(theme)
-        default:
-            PluginLoginSheet(platformID: platformID)
-        }
+        // build48 全插件：登录只走插件 auth，内置登录页已删。
+        PluginLoginSheet(platformID: platformID)
     }
 
-    /// 内置平台的原生登录昵称（登录态在各自 Auth 里，不在插件里）。
-    /// 旧「账号登录」页删掉后，登录状态统一在这一页看。
-    private func nativeNickname(for platformID: String) -> String? {
-        switch platformID {
-        case "netease":
-            return auth.isLoggedIn ? (auth.user?.nickname ?? "已登录") : nil
-        case "qq":
-            return qqAuth.isLoggedIn ? (qqAuth.nickname.isEmpty ? "已登录" : qqAuth.nickname) : nil
-        case "kugou":
-            return kugouAuth.isLoggedIn ? (kugouAuth.nickname.isEmpty ? "已登录" : kugouAuth.nickname) : nil
-        case "qishui":
-            return qishuiAuth.isLoggedIn ? qishuiAuth.nickname : nil
-        case "bodian":
-            return bodianAuth.isLoggedIn ? (bodianAuth.nickname.isEmpty ? "已登录" : bodianAuth.nickname) : nil
-        case "bilibili":
-            return bilibiliAuth.isLoggedIn ? (bilibiliAuth.nickname.isEmpty ? "已登录" : bilibiliAuth.nickname) : nil
-        default:
-            return nil
-        }
-    }
+    private func nativeNickname(for platformID: String) -> String? { nil }
 
     private var logoutDialogTitle: String {
         guard let logoutPlatformID,
@@ -203,34 +175,22 @@ struct PlatformPluginSheet: View {
     }
 
     private func logoutNative(_ platformID: String) {
-        switch platformID {
-        case "netease":
-            auth.logout()
-            WebLoginDataCleaner.clearNetEase()
-        case "qq":
-            qqAuth.logout()
-            WebLoginDataCleaner.clearQQMusic()
-        case "kugou":
-            kugouAuth.logout()
-            WebLoginDataCleaner.clearKugou()
-        default:
-            return
+        if let platform = registry.platform(id: platformID) {
+            Task { await registry.logout(platform) }
         }
         ToastCenter.shared.show("已退出登录")
     }
 
     private func detail(for platform: PluginPlatformRegistry.Platform) -> String {
         var parts: [String] = []
-        if platform.isBuiltIn, platform.pluginID == nil {
-            parts.append("Beans 内置")
-        } else if let version = platform.pluginVersion {
-            parts.append(platform.isBuiltIn ? "内置 + 插件 \(version)" : "插件 \(version)")
+        if let version = platform.pluginVersion {
+            parts.append("插件 \(version)")
         }
         if let nickname = nativeNickname(for: platform.id) ?? platform.pluginNickname {
             parts.append("已登录：\(nickname)")
         } else if let error = platform.runtimeError {
             parts.append("启动失败：\(error)")
-        } else if platform.pluginID != nil, !platform.isBuiltIn, !platform.runtimeReady {
+        } else if platform.pluginID != nil, !platform.runtimeReady {
             parts.append("正在启动…")
         }
         parts.append(platform.enabled ? "启用" : "已停用")
@@ -244,8 +204,7 @@ struct PlatformPluginSheet: View {
                 .frame(width: 9, height: 9)
             Button {
                 BeansHaptics.tap()
-                if ["netease", "qq", "kugou"].contains(platform.id),
-                   nativeNickname(for: platform.id) != nil {
+                if platform.pluginNickname != nil {
                     logoutPlatformID = platform.id
                 } else {
                     loginPlatformID = platform.id
@@ -369,6 +328,7 @@ struct PlatformPluginSheet: View {
 /// 默认源为公开的 Coda 插件源；Spotify 按用户要求不显示、不安装。
 private struct PlatformPluginSourceSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var registry = PluginPlatformRegistry.shared
     let onInstalled: (String) -> Void
 
     @AppStorage("beans.platformPluginSourceURL")
@@ -427,11 +387,12 @@ private struct PlatformPluginSourceSheet: View {
                             Button {
                                 install(entry)
                             } label: {
-                                Text(installingID == entry.id ? "安装中…" : "安装")
+                                Text(installingID == entry.id ? "安装中…" : installStateText(entry))
                                     .font(BeansFont.appFont(15, .semibold))
-                                    .foregroundStyle(Color.beansAmber)
+                                    .foregroundStyle(isInstalledCurrent(entry)
+                                        ? Color.beansComment : Color.beansAmber)
                             }
-                            .disabled(installingID != nil)
+                            .disabled(installingID != nil || isInstalledCurrent(entry))
                         }
                         .padding(16)
                         .background {
@@ -456,6 +417,24 @@ private struct PlatformPluginSourceSheet: View {
         .onAppear {
             if entries.isEmpty { loadSource() }
         }
+    }
+
+    /// 三态：未装=安装 / 同版=已安装 / 源版本更高=更新。
+    private func installedVersion(_ entry: PlatformPluginSourceEntry) -> String? {
+        registry.platforms.first { $0.pluginID == entry.id || $0.id == entry.id }?.pluginVersion
+    }
+    private func isInstalledCurrent(_ entry: PlatformPluginSourceEntry) -> Bool {
+        guard let installed = installedVersion(entry) else { return false }
+        guard let a = SemanticVersion(installed), let b = SemanticVersion(entry.version)
+        else { return installed == entry.version }
+        return a >= b
+    }
+    private func installStateText(_ entry: PlatformPluginSourceEntry) -> String {
+        guard let installed = installedVersion(entry) else { return "安装" }
+        if let a = SemanticVersion(installed), let b = SemanticVersion(entry.version), b > a {
+            return "更新"
+        }
+        return "已安装"
     }
 
     private func loadSource() {
