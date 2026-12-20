@@ -30,6 +30,10 @@ private struct HomeDiscoveryShelf: Identifiable {
     let provider: SearchProvider?
     let kind: Kind
     var id: String { "\(platformID)-\(title)" }
+    var songs: [Song] {
+        if case .songs(let v) = kind { return v }
+        return []
+    }
     var isEmpty: Bool {
         switch kind {
         case .songs(let v): return v.isEmpty
@@ -1468,18 +1472,18 @@ struct DiscoverView: View {
 
             if !qqRadioStations.isEmpty {
                 radioShelf(title: "电台", provider: .qq,
-                           stations: qqRadioStations.prefix(20).map {
-                               (name: $0.name, coverURL: $0.coverURL,
+                           stations: qqRadioStations.prefix(20).map { station in
+                               (name: station.name, coverURL: station.coverURL,
                                 subtitle: "QQ电台 · 点开播放",
-                                action: { startQQRadio($0) })
+                                action: { startQQRadio(station) })
                            })
             }
             if !qishuiRadioStations.isEmpty {
                 radioShelf(title: "电台", provider: .qishui,
-                           stations: qishuiRadioStations.prefix(20).map {
-                               (name: $0.name, coverURL: $0.coverURL,
+                           stations: qishuiRadioStations.prefix(20).map { station in
+                               (name: station.name, coverURL: station.coverURL,
                                 subtitle: "汽水电台 · 点开播放",
-                                action: { startQishuiRadio($0) })
+                                action: { startQishuiRadio(station) })
                            })
             }
         }
@@ -1530,28 +1534,28 @@ struct DiscoverView: View {
             }
             .beansCompatScrollClipDisabled()
         case .playlists(let playlists):
-            coverShelf(items: playlists.prefix(20).map {
-                (title: $0.name, coverURL: $0.coverURL,
-                 subtitle: $0.trackCount > 0 ? "\($0.trackCount) 首" : shelf.platformName,
-                 action: { openRoute(DiscoverRoute.playlist($0)) })
+            coverShelf(items: playlists.prefix(20).map { playlist in
+                (title: playlist.name, coverURL: playlist.coverURL,
+                 subtitle: playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : shelf.platformName,
+                 action: { openRoute(DiscoverRoute.playlist(playlist)) })
             })
         case .pluginPlaylists(let playlists):
-            coverShelf(items: playlists.prefix(20).map {
-                (title: $0.title, coverURL: $0.coverURL,
-                 subtitle: $0.trackCount > 0 ? "\($0.trackCount) 首" : shelf.platformName,
-                 action: { openPluginPlaylist($0) })
+            coverShelf(items: playlists.prefix(20).map { playlist in
+                (title: playlist.title, coverURL: playlist.coverURL,
+                 subtitle: playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : shelf.platformName,
+                 action: { openPluginPlaylist(playlist) })
             })
         case .albums(let albums):
-            coverShelf(items: albums.prefix(20).map {
-                (title: $0.name, coverURL: $0.coverURL,
-                 subtitle: $0.artistName,
-                 action: { openRoute(DiscoverRoute.album($0)) })
+            coverShelf(items: albums.prefix(20).map { album in
+                (title: album.name, coverURL: album.coverURL,
+                 subtitle: album.artistName,
+                 action: { openRoute(DiscoverRoute.album(album)) })
             })
         case .artists(let artists):
-            coverShelf(items: artists.prefix(20).map {
-                (title: $0.name, coverURL: $0.coverURL,
+            coverShelf(items: artists.prefix(20).map { artist in
+                (title: artist.name, coverURL: artist.coverURL,
                  subtitle: shelf.platformName,
-                 action: { openRoute(DiscoverRoute.artist($0)) })
+                 action: { openRoute(DiscoverRoute.artist(artist)) })
             })
         }
     }
