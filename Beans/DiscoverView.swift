@@ -1042,18 +1042,21 @@ struct DiscoverView: View {
 
     // MARK: - 每日推荐
 
-    /// 全平台同页显示（同 Coda，2026-12-19 用户要求）：不用再切换平台，
-    /// 聚合漫游 + 各平台漫游/猜你喜欢一行、各平台每日推荐一行、汽水听歌模式
-    /// 全部排在首页同一页；点哪张卡才拉哪个平台，音质走原取流不降。
+    /// 全平台同页显示（同 Coda，2026-12-19 用户要求）：不用再切换平台。
+    /// 2026-12-20 改仿 Coda 大竖卡：各平台漫游/猜你喜欢与每日推荐混排一排，
+    /// 下方一条跨平台聚合漫游横条，再下面汽水听歌模式；点哪张卡才拉哪个
+    /// 平台，音质走原取流不降。
     private var dailySection: some View {
         VStack(alignment: .leading, spacing: 26) {
             VStack(alignment: .leading, spacing: 14) {
                 if !isNativeClean {
                     SectionHeader(title: "专属精选推荐")
                 }
+                // 仿 Coda 大竖卡（2026-12-20 用户截图要求）：各平台漫游和每日
+                // 按平台交错混在同一排横滑，下一张露边；聚合漫游移到下方横条。
+                // 用 HStack 不用 LazyHStack，免得横向宽度量错滑不动。
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 14) {
-                        aggregateRoamingCard
                         neteaseRecommendationCard(
                             title: "网易云漫游",
                             subtitle: "私人漫游 · 点开直接播放",
@@ -1061,8 +1064,25 @@ struct DiscoverView: View {
                             coverURL: nil,
                             gradient: [Color(red: 0.16, green: 0.22, blue: 0.42), Color(red: 0.41, green: 0.28, blue: 0.65)],
                             loadingKey: "fm",
-                            emphasized: true
+                            emphasized: true,
+                            large: true,
+                            platform: "网易云"
                         ) { startPersonalFM() }
+                        neteaseRecommendationCard(
+                            title: "网易云每日",
+                            subtitle: "每天 6:00 更新",
+                            icon: "calendar",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.95, green: 0.36, blue: 0.28), Color(red: 0.96, green: 0.68, blue: 0.30)],
+                            loadingKey: "daily-netease",
+                            emphasized: true,
+                            large: true,
+                            platform: "网易云"
+                        ) {
+                            openPlatformDaily(key: "daily-netease", title: "网易云每日推荐", provider: .netease) {
+                                (try? await NetEaseAPI.shared.dailyRecommend()) ?? []
+                            }
+                        }
                         neteaseRecommendationCard(
                             title: "网易云心动",
                             subtitle: "红心歌曲和相似推荐",
@@ -1070,7 +1090,9 @@ struct DiscoverView: View {
                             coverURL: nil,
                             gradient: [Color(red: 0.84, green: 0.16, blue: 0.38), Color(red: 0.98, green: 0.43, blue: 0.35)],
                             loadingKey: "heartbeat",
-                            emphasized: true
+                            emphasized: true,
+                            large: true,
+                            platform: "网易云"
                         ) { startHeartbeatMode() }
                         neteaseRecommendationCard(
                             title: "QQ猜你喜欢",
@@ -1079,75 +1101,10 @@ struct DiscoverView: View {
                             coverURL: nil,
                             gradient: [Color(red: 0.10, green: 0.72, blue: 0.38), Color(red: 0.16, green: 0.86, blue: 0.55)],
                             loadingKey: "qqGuess",
-                            emphasized: true
+                            emphasized: true,
+                            large: true,
+                            platform: "QQ音乐"
                         ) { startQQGuessYouLike() }
-                        neteaseRecommendationCard(
-                            title: "酷狗漫游",
-                            subtitle: "私人漫游 · 点开直接播放",
-                            icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
-                            gradient: [Color(red: 0.08, green: 0.46, blue: 0.82), Color(red: 0.18, green: 0.72, blue: 0.72)],
-                            loadingKey: "kugouFM",
-                            emphasized: true
-                        ) { startKugouPersonalFM() }
-                        neteaseRecommendationCard(
-                            title: "汽水推荐",
-                            subtitle: "默认推荐 · 点开直接播放",
-                            icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
-                            gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.85, green: 0.25, blue: 0.55)],
-                            loadingKey: "qishui-\(QishuiScene.defaultRecommendation.mode)",
-                            emphasized: true
-                        ) { startQishuiScene(.defaultRecommendation) }
-                        neteaseRecommendationCard(
-                            title: "波点漫游",
-                            subtitle: "私人漫游 · 点开直接播放",
-                            icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
-                            gradient: [Color(red: 0.20, green: 0.65, blue: 0.95), Color(red: 0.45, green: 0.35, blue: 0.98)],
-                            loadingKey: "bodianFM",
-                            emphasized: true
-                        ) { startBodianPersonalFM() }
-                        neteaseRecommendationCard(
-                            title: "酷我漫游",
-                            subtitle: "热门歌曲 · 点开直接播放",
-                            icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
-                            gradient: [Color(red: 0.95, green: 0.70, blue: 0.10), Color(red: 0.90, green: 0.45, blue: 0.12)],
-                            loadingKey: "kuwoFM",
-                            emphasized: true
-                        ) { startKuwoRoaming() }
-                        Color.clear.frame(width: 0, height: 1)
-                    }
-                    .padding(.vertical, 3)
-                    .frame(height: isNativeClean ? 178 : 166)
-                }
-                .beansCompatScrollClipDisabled()
-                .padding(.trailing, isNativeClean ? -24 : 0)
-            }
-
-            VStack(alignment: .leading, spacing: 14) {
-                if !isNativeClean {
-                    SectionHeader(title: "每日推荐")
-                }
-                // 用 HStack 不用 LazyHStack：这一行在首屏下方，懒加载时横向
-                // 内容宽度会被量成只有一屏，左右滑不动（2026-12-20 用户反馈；
-                // 首屏顶部的漫游行量得对、能滑）。卡片大小不变。
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        neteaseRecommendationCard(
-                            title: "网易云每日",
-                            subtitle: "每天 6:00 更新",
-                            icon: "calendar",
-                            coverURL: nil,
-                            gradient: [Color(red: 0.95, green: 0.36, blue: 0.28), Color(red: 0.96, green: 0.68, blue: 0.30)],
-                            loadingKey: "daily-netease",
-                            emphasized: true
-                        ) {
-                            openPlatformDaily(key: "daily-netease", title: "网易云每日推荐", provider: .netease) {
-                                (try? await NetEaseAPI.shared.dailyRecommend()) ?? []
-                            }
-                        }
                         neteaseRecommendationCard(
                             title: "QQ每日",
                             subtitle: "每天 6:00 更新",
@@ -1155,12 +1112,25 @@ struct DiscoverView: View {
                             coverURL: nil,
                             gradient: [Color(red: 0.15, green: 0.55, blue: 0.92), Color(red: 0.20, green: 0.78, blue: 0.84)],
                             loadingKey: "daily-qq",
-                            emphasized: true
+                            emphasized: true,
+                            large: true,
+                            platform: "QQ音乐"
                         ) {
                             openPlatformDaily(key: "daily-qq", title: "QQ每日推荐", provider: .qq) {
                                 (try? await QQMusicAPI.shared.recommendSongs(limit: 30)) ?? []
                             }
                         }
+                        neteaseRecommendationCard(
+                            title: "酷狗漫游",
+                            subtitle: "私人漫游 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.08, green: 0.46, blue: 0.82), Color(red: 0.18, green: 0.72, blue: 0.72)],
+                            loadingKey: "kugouFM",
+                            emphasized: true,
+                            large: true,
+                            platform: "酷狗"
+                        ) { startKugouPersonalFM() }
                         neteaseRecommendationCard(
                             title: "酷狗每日",
                             subtitle: "每天 6:00 更新",
@@ -1168,12 +1138,25 @@ struct DiscoverView: View {
                             coverURL: nil,
                             gradient: [Color(red: 0.08, green: 0.46, blue: 0.82), Color(red: 0.30, green: 0.70, blue: 0.95)],
                             loadingKey: "daily-kugou",
-                            emphasized: true
+                            emphasized: true,
+                            large: true,
+                            platform: "酷狗"
                         ) {
                             openPlatformDaily(key: "daily-kugou", title: "酷狗每日推荐", provider: .kugou) {
                                 await loadKugouDailySongs(limit: 30)
                             }
                         }
+                        neteaseRecommendationCard(
+                            title: "汽水推荐",
+                            subtitle: "默认推荐 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.85, green: 0.25, blue: 0.55)],
+                            loadingKey: "qishui-\(QishuiScene.defaultRecommendation.mode)",
+                            emphasized: true,
+                            large: true,
+                            platform: "汽水"
+                        ) { startQishuiScene(.defaultRecommendation) }
                         neteaseRecommendationCard(
                             title: "汽水每日",
                             subtitle: "默认推荐",
@@ -1181,8 +1164,21 @@ struct DiscoverView: View {
                             coverURL: nil,
                             gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.99, green: 0.72, blue: 0.25)],
                             loadingKey: "qishuiDaily",
-                            emphasized: true
+                            emphasized: true,
+                            large: true,
+                            platform: "汽水"
                         ) { startQishuiDaily() }
+                        neteaseRecommendationCard(
+                            title: "波点漫游",
+                            subtitle: "私人漫游 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: nil,
+                            gradient: [Color(red: 0.20, green: 0.65, blue: 0.95), Color(red: 0.45, green: 0.35, blue: 0.98)],
+                            loadingKey: "bodianFM",
+                            emphasized: true,
+                            large: true,
+                            platform: "波点"
+                        ) { startBodianPersonalFM() }
                         neteaseRecommendationCard(
                             title: "波点每日",
                             subtitle: "每天更新",
@@ -1190,29 +1186,35 @@ struct DiscoverView: View {
                             coverURL: nil,
                             gradient: [Color(red: 0.55, green: 0.35, blue: 0.98), Color(red: 0.35, green: 0.20, blue: 0.85)],
                             loadingKey: "daily-bodian",
-                            emphasized: true
+                            emphasized: true,
+                            large: true,
+                            platform: "波点"
                         ) {
                             openPlatformDaily(key: "daily-bodian", title: "波点每日推荐", provider: .bodian) {
                                 (try? await BodianMusicAPI.shared.dailySongs(limit: 30)) ?? []
                             }
                         }
                         neteaseRecommendationCard(
-                            title: "酷我热门",
-                            subtitle: "点开直接播放",
-                            icon: "flame.fill",
+                            title: "酷我漫游",
+                            subtitle: "热门歌曲 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
                             coverURL: nil,
                             gradient: [Color(red: 0.95, green: 0.70, blue: 0.10), Color(red: 0.90, green: 0.45, blue: 0.12)],
                             loadingKey: "kuwoFM",
-                            emphasized: true
+                            emphasized: true,
+                            large: true,
+                            platform: "酷我"
                         ) { startKuwoRoaming() }
                         Color.clear.frame(width: 0, height: 1)
                     }
                     .padding(.vertical, 3)
-                    .frame(height: isNativeClean ? 178 : 166)
+                    .frame(height: 338)
                 }
                 .beansCompatScrollClipDisabled()
                 .padding(.trailing, isNativeClean ? -24 : 0)
             }
+
+            aggregateRoamingBar
 
             qishuiRecommendationCards(includeAggregateAndDaily: false)
 
@@ -1604,12 +1606,17 @@ struct DiscoverView: View {
         loadingKey: String?,
         emphasized: Bool = false,
         translucent: Bool = false,
+        large: Bool = false,
+        platform: String? = nil,
         action: @escaping () -> Void
     ) -> some View {
         // All recommendation cards share one size (like Kugou's row):
         // QQ 每日推荐 / 猜你喜欢 match 私人漫游 exactly.
-        let cardWidth: CGFloat = emphasized ? (isNativeClean ? 172 : 160) : (isNativeClean ? 160 : 148)
-        let cardHeight: CGFloat = cardWidth
+        // large = 仿 Coda 专属精选大竖卡（2026-12-20 用户截图要求）：
+        // 约 248x330，下一张露边，右上角平台标，底部专属推荐+大标题。
+        let cardWidth: CGFloat = large ? 248 : (emphasized ? (isNativeClean ? 172 : 160) : (isNativeClean ? 160 : 148))
+        let cardHeight: CGFloat = large ? 330 : cardWidth
+        let cardRadius: CGFloat = large ? 22 : 10
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
                 if let coverURL {
@@ -1623,7 +1630,7 @@ struct DiscoverView: View {
                             )
                         }
                 } else {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
                         .fill(LinearGradient(
                             // 半透明时用白透底，不再叠橙红渐变，否则封面颜色透不出来、
                             // 汽水板块看着永远是红的（2026-12-20 用户截图反馈）。
@@ -1634,16 +1641,25 @@ struct DiscoverView: View {
                         .overlay(alignment: .topTrailing) {
                             Circle()
                                 .fill(.white.opacity(0.16))
-                                .frame(width: 92, height: 92)
+                                .frame(width: large ? 150 : 92, height: large ? 150 : 92)
                                 .blur(radius: 3)
-                                .offset(x: 24, y: -26)
+                                .offset(x: large ? 40 : 24, y: large ? -44 : -26)
                         }
                         .overlay(alignment: .center) {
                             Image(systemName: icon)
-                                .font(.system(size: 46, weight: .semibold))
+                                .font(.system(size: large ? 84 : 46, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.32))
-                                .offset(x: 34, y: -18)
+                                .offset(x: large ? 52 : 34, y: large ? -52 : -18)
                         }
+                }
+
+                if large, let platform {
+                    // Coda 大卡右上角的平台标
+                    Text(platform)
+                        .font(BeansFont.appFont(15, .bold))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(18)
                 }
 
                 VStack(alignment: .leading, spacing: 7) {
@@ -1658,22 +1674,28 @@ struct DiscoverView: View {
                     }
                     .foregroundStyle(.white.opacity(0.92))
                     Spacer(minLength: 0)
+                    if large {
+                        Text("专属推荐")
+                            .font(BeansFont.appFont(14, .semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .lineLimit(1)
+                    }
                     Text(LocalizedStringKey(title))
-                        .font(BeansFont.appFont(isNativeClean ? 20 : 18, .bold))
+                        .font(BeansFont.appFont(large ? 26 : (isNativeClean ? 20 : 18), .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(BeansFont.appFont(12, .semibold))
+                        .font(BeansFont.appFont(large ? 14 : 12, .semibold))
                         .foregroundStyle(.white.opacity(0.78))
                         .lineLimit(2)
                         .minimumScaleFactor(0.82)
                 }
-                .padding(14)
+                .padding(large ? 18 : 14)
             }
             .frame(width: cardWidth, height: cardHeight)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
             .shadow(color: Color.black.opacity(isNativeClean ? 0.06 : 0.12), radius: 16, x: 0, y: 8)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
         }
         .buttonStyle(GlassPressButtonStyle(scale: 0.95))
         .disabled(loadingKey != nil && recommendationActionLoading != nil)
@@ -1756,6 +1778,64 @@ struct DiscoverView: View {
         ) {
             startAggregateRoaming()
         }
+    }
+
+    /// 首页大卡下方的一条跨平台聚合漫游横条（仿 Coda，2026-12-20 用户截图）：
+    /// 左边粉紫圆标、标题+融合平台、右边播放钮，整条点开直接混播。
+    private var aggregateRoamingBar: some View {
+        Button {
+            startAggregateRoaming()
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(LinearGradient(
+                            colors: [Color(red: 0.92, green: 0.30, blue: 0.62), Color(red: 0.45, green: 0.20, blue: 0.85)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Image(systemName: "wave.3.right")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 52, height: 52)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("跨平台聚合漫游")
+                        .font(BeansFont.appFont(17, .bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("融合 网易云 + QQ + 酷狗 + 汽水 + 波点 + 酷我")
+                        .font(BeansFont.appFont(13, .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+
+                Spacer(minLength: 0)
+
+                if recommendationActionLoading == "aggregateFM" {
+                    ProgressView()
+                        .frame(width: 44, height: 44)
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(Color.primary.opacity(0.06))
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.primary.opacity(0.75))
+                    }
+                    .frame(width: 44, height: 44)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemBackground))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .buttonStyle(GlassPressButtonStyle(scale: 0.98))
+        .disabled(recommendationActionLoading != nil)
     }
 
     /// 波点漫游：登录了用私人漫游，没登录/拉不到就用波点首页推荐兜底，
