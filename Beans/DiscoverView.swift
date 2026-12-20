@@ -1625,7 +1625,11 @@ struct DiscoverView: View {
                 } else {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(LinearGradient(
-                            colors: translucent ? gradient.map { $0.opacity(0.38) } : gradient,
+                            // 半透明时用白透底，不再叠橙红渐变，否则封面颜色透不出来、
+                            // 汽水板块看着永远是红的（2026-12-20 用户截图反馈）。
+                            colors: translucent
+                                ? [Color.white.opacity(0.16), Color.white.opacity(0.07)]
+                                : gradient,
                             startPoint: .topLeading, endPoint: .bottomTrailing))
                         .overlay(alignment: .topTrailing) {
                             Circle()
@@ -1920,11 +1924,13 @@ struct DiscoverView: View {
                     colors: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.85, green: 0.25, blue: 0.55)],
                     startPoint: .topLeading, endPoint: .bottomTrailing)
                 if let coverURL = player.currentSong?.coverURL {
-                    CoverImage(url: coverURL, song: player.currentSong, size: 420, cornerRadius: 0)
+                    // 尺寸要盖满整个板块（3 行卡片约 550pt 高），420 只盖上半截、
+                    // 下半截露出橙红底，看着不随封面变色。
+                    CoverImage(url: coverURL, song: player.currentSong, size: 900, cornerRadius: 0)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                         .blur(radius: 36)
-                        .overlay(Color.black.opacity(0.42))
+                        .overlay(Color.black.opacity(0.22))
                         .id(coverURL)
                         .transition(.opacity)
                 }
