@@ -271,25 +271,19 @@ struct PlatformPluginSheet: View {
                 }
             ))
             .labelsHidden()
-            // 每行右边都留一样宽的卸载位（没插件的行留空），
-            // 不然有垃圾桶的行开关被往左挤、一排开关对不齐。
-            Group {
-                if let pluginID = platform.pluginID {
-                    Button {
-                        uninstallPluginID = pluginID
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Color.red.opacity(0.85))
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Color.clear
-                }
-            }
-            .frame(width: 28)
         }
         .padding(.vertical, 13)
+        // 不放垃圾桶图标（只有装了插件的行才有，看着不整齐）；
+        // 卸载改成长按这一行。
+        .contextMenu {
+            if let pluginID = platform.pluginID {
+                Button(role: .destructive) {
+                    uninstallPluginID = pluginID
+                } label: {
+                    Label("卸载插件", systemImage: "trash")
+                }
+            }
+        }
     }
 
     private func sectionTitle(_ title: String) -> some View {
