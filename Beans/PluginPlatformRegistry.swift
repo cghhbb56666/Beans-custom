@@ -441,6 +441,40 @@ final class PluginPlatformRegistry: ObservableObject {
         try confirmLogin(platform, value)
     }
 
+    /// 插件平台推荐歌曲（recommendations@1，如 Apple Music 首页卡）。
+    /// AM 曲目受 DRM 保护不能直播，转换成 Beans Song 后靠播放器
+    /// 跨平台匹配在其它平台找同一首播；id 用负数哈希，避免误播
+    /// 网易云同 id 的歌。
+    func recommendedSongs(platformID: String) async -> [Song] {
+        guard let platform = platform(id: platformID),
+              platform.enabled,
+              registration(for: platform)?.has("recommendations@1", "getRecommendedSongs") == true,
+              let runtime = runtime(for: platform),
+              let value = try? await runtime.invoke(
+                source: platform.id, capability: "recommendations@1",
+                member: "getRecommendedSongs", []
+              ),
+              let items = value.array
+        else { return [] }
+        return items.compactMap { item in
+            guard let title = item["title"]?.string, !title.isEmpty else { return nil }
+            let artists = (item["artists"]?.array ?? [])
+                .compactMap { $0["name"]?.string ?? $0.string }
+                .filter { !$0.isEmpty }
+                .joined(separator: " / ")
+            let album = item["album"]?["name"]?.string ?? item["album"]?.string ?? ""
+            let cover = item["coverUrl"]?.string.flatMap(URL.init(string:))
+            let duration = (item["durationMs"]?.double ?? 0) / 1000
+            var hash = 5381
+            for byte in (item["id"]?.string ?? title).utf8 {
+                hash = ((hash << 5) &+ hash) &+ Int(byte)
+            }
+            return Song(id: -abs(hash % 2_000_000_000) - 1, name: title,
+                        artists: artists, album: album, coverURL: cover,
+                        duration: duration, source: .netease)
+        }
+    }
+
     func logout(_ platform: Platform) async {
         if hasAuth(platform, "logout") {
             _ = try? await callAuth(platform, "logout")

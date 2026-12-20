@@ -72,6 +72,7 @@ struct DiscoverView: View {
     @State private var qqRadioStations: [QQMusicAPI.QQRadioStation] = []
     @State private var homeShelvesLoaded = false
     @ObservedObject private var bodianAPI = BodianMusicAPI.shared
+    @ObservedObject private var pluginRegistry = PluginPlatformRegistry.shared
     @State private var showHomePlatformMenu = false
     @State private var showProfile = false
     @State private var showSectionSort = false
@@ -127,6 +128,13 @@ struct DiscoverView: View {
     @AppStorage("beans.remoteAnnouncement.homeBannerDismissedKey") private var remoteAnnouncementBannerDismissedKey = ""
     @AppStorage("beans.showSongVIPBadge") private var showSongVIPBadge = true
     private var homeProviders: [SearchProvider] { platformPrefs.enabledSearchProviders }
+    /// 首页大卡平台顺序：与「平台显示」/插件页同一份统一顺序。
+    private var homeCardPlatformIDs: [String] {
+        let existing = pluginRegistry.platforms.isEmpty
+            ? SearchProvider.allCases.map(\.pluginPlatformID) + ["kuwo"]
+            : pluginRegistry.platforms.map(\.id)
+        return platformPrefs.orderedPlatformIDs(existing: existing)
+    }
     /// 首页数据源：网易云 / QQ音乐（与搜索页同一控件样式）
     private var source: SearchProvider {
         guard let saved = SearchProvider(rawValue: homeSourceRaw), homeProviders.contains(saved) else {
@@ -1228,7 +1236,99 @@ struct DiscoverView: View {
                         }
             }
         case .bilibili:
+            Group {
+                        neteaseRecommendationCard(
+                            title: "哔哩漫游",
+                            subtitle: "热门推荐 · 点开直接播放",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: platformCover("哔哩哔哩", 0),
+                            gradient: [Color(red: 0.98, green: 0.45, blue: 0.62), Color(red: 0.92, green: 0.30, blue: 0.48)],
+                            loadingKey: "bilibiliFM",
+                            emphasized: true,
+                            large: true,
+                            platform: "哔哩哔哩"
+                        ) { startBilibiliRoaming() }
+                        neteaseRecommendationCard(
+                            title: "哔哩推荐",
+                            subtitle: "音乐区热门",
+                            icon: "calendar",
+                            coverURL: platformCover("哔哩哔哩", 1),
+                            gradient: [Color(red: 0.20, green: 0.72, blue: 0.92), Color(red: 0.98, green: 0.45, blue: 0.62)],
+                            loadingKey: "daily-bilibili",
+                            emphasized: true,
+                            large: true,
+                            platform: "哔哩哔哩"
+                        ) {
+                            openPlatformDaily(key: "daily-bilibili", title: "哔哩哔哩推荐", provider: .bilibili) {
+                                (try? await BilibiliAPI.shared.recommendedSongs(limit: 30)) ?? []
+                            }
+                        }
+            }
+        }
+    }
+
+    /// 插件平台大卡（Apple Music 等）：装了插件才出现，顺序跟
+    /// 「平台显示」统一顺序走。酷我卡也归到这里统一排。
+    @ViewBuilder
+    private func pluginPlatformCards(_ platformID: String) -> some View {
+        switch platformID {
+        case "kuwo":
+            neteaseRecommendationCard(
+                title: "酷我漫游",
+                subtitle: "热门歌曲 · 点开直接播放",
+                icon: "wave.3.right.circle.fill",
+                coverURL: platformCover("酷我", 0),
+                gradient: [Color(red: 0.95, green: 0.70, blue: 0.10), Color(red: 0.90, green: 0.45, blue: 0.12)],
+                loadingKey: "kuwoFM",
+                emphasized: true,
+                large: true,
+                platform: "酷我"
+            ) { startKuwoRoaming() }
+        case "applemusic":
+            if pluginRegistry.platform(id: "applemusic")?.enabled == true {
+                neteaseRecommendationCard(
+                    title: "Apple 推荐",
+                    subtitle: "为你推荐 · 点开直接播放",
+                    icon: "heart.circle.fill",
+                    coverURL: platformCover("Apple Music", 0),
+                    gradient: [Color(red: 0.98, green: 0.18, blue: 0.28), Color(red: 0.85, green: 0.25, blue: 0.45)],
+                    loadingKey: "appleFM",
+                    emphasized: true,
+                    large: true,
+                    platform: "Apple"
+                ) { startAppleMusicRoaming() }
+            }
+        default:
             EmptyView()
+        }
+    }
+
+    private func startBilibiliRoaming() {
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = "bilibiliFM"
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            let songs = (try? await BilibiliAPI.shared.recommendedSongs(limit: 30)) ?? []
+            if songs.isEmpty {
+                ToastCenter.shared.show("哔哩漫游暂时没有推荐")
+            } else {
+                player.play(songs: songs.shuffled(), startAt: 0)
+            }
+        }
+    }
+
+    private func startAppleMusicRoaming() {
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = "appleFM"
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            pluginRegistry.loadIfNeeded()
+            let songs = await pluginRegistry.recommendedSongs(platformID: "applemusic")
+            if songs.isEmpty {
+                ToastCenter.shared.show("Apple Music 推荐暂时没有内容，确认插件页已登录")
+            } else {
+                player.play(songs: songs, startAt: 0)
+            }
         }
     }
 
@@ -1247,20 +1347,15 @@ struct DiscoverView: View {
                         // （2026-12-20 用户要求）；隐藏的平台卡片也显示
                         // （同日用户追加「隐藏的也显示出来吧」），
                         // 只按顺序排、不按显示/隐藏过滤。
-                        ForEach(platformPrefs.orderedSearchProviders) { provider in
-                            platformRecommendationCards(provider)
+                        // 全平台卡片按「平台显示」统一顺序排（含酷我、
+                        // Apple Music、哔哩哔哩），隐藏的也显示。
+                        ForEach(homeCardPlatformIDs, id: \.self) { platformID in
+                            if let provider = SearchProvider(pluginPlatformID: platformID) {
+                                platformRecommendationCards(provider)
+                            } else {
+                                pluginPlatformCards(platformID)
+                            }
                         }
-                        neteaseRecommendationCard(
-                            title: "酷我漫游",
-                            subtitle: "热门歌曲 · 点开直接播放",
-                            icon: "wave.3.right.circle.fill",
-                            coverURL: platformCover("酷我", 0),
-                            gradient: [Color(red: 0.95, green: 0.70, blue: 0.10), Color(red: 0.90, green: 0.45, blue: 0.12)],
-                            loadingKey: "kuwoFM",
-                            emphasized: true,
-                            large: true,
-                            platform: "酷我"
-                        ) { startKuwoRoaming() }
                         Color.clear.frame(width: 0, height: 1)
                     }
                     .padding(.vertical, 3)
@@ -1986,9 +2081,16 @@ struct DiscoverView: View {
         async let kuwo = roamingBucket {
             (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: "热门", limit: 10)) ?? []
         }
+        async let bilibili = roamingBucket {
+            (try? await BilibiliAPI.shared.recommendedSongs(limit: 10)) ?? []
+        }
+        async let apple = roamingBucket {
+            await PluginPlatformRegistry.shared.recommendedSongs(platformID: "applemusic")
+        }
         let fetched: [(String, [Song])] = [
             ("网易云", await netease), ("QQ音乐", await qq), ("酷狗", await kugou),
             ("汽水", await qishui), ("波点", await bodian), ("酷我", await kuwo),
+            ("哔哩哔哩", await bilibili), ("Apple Music", await apple),
         ]
         var covers: [String: [URL]] = [:]
         for (platform, songs) in fetched {
@@ -2070,7 +2172,6 @@ struct DiscoverView: View {
                 "聚合漫游各平台返回：\(named.map { "\($0.0)\($0.1.count)首" }.joined(separator: "/")) 登录 网易\(neteaseLoggedIn)/QQ\(qqLoggedIn)/酷狗\(kugouLoggedIn)/汽水\(qishuiLoggedIn)/波点\(bodianLoggedIn)",
                 level: .info)
             let buckets = named.map(\.1).filter { !$0.isEmpty }
-            let contributed = named.filter { !$0.1.isEmpty }.map(\.0)
             var seen = Set<String>()
             var mixed: [Song] = []
             let maxCount = buckets.map(\.count).max() ?? 0
@@ -2086,7 +2187,7 @@ struct DiscoverView: View {
             }
             if !mixed.isEmpty {
                 player.play(songs: mixed, startAt: 0)
-                ToastCenter.shared.show("已开启聚合漫游（\(contributed.joined(separator: "+"))）", duration: 4)
+                // 不再弹「已开启聚合漫游」弹窗（2026-12-20 用户要求去掉）。
             } else if !fallbackSongs.isEmpty {
                 var fallbackSeen = Set<String>()
                 let fallback = fallbackSongs.filter { fallbackSeen.insert($0.identityKey).inserted }

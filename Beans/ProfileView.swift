@@ -522,7 +522,7 @@ struct ProfileView: View {
         }
         .sheet(isPresented: $showSettings) {
             settingsScreen(SettingsView(onClose: { showSettings = false }))
-                .modifier(BeansSheetModifier(detents: [.fraction(0.62), .large], dragIndicator: true))
+                .modifier(BeansSheetModifier(detents: [.large], dragIndicator: true))
                 .modifier(SettingsLiquidSheetPresentation())
         }
         .sheet(isPresented: $showDeveloperTools) {
