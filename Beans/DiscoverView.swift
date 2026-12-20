@@ -123,7 +123,10 @@ struct DiscoverView: View {
     @State private var aggregateRoamingGeneration = 0
     /// 首页大卡各平台封面（预载各平台推荐歌的封面，不再纯色，2026-12-20 用户反馈）。
     @State private var platformCardCovers: [String: [URL]] = [:]
-    @State private var platformCardCoversLoaded = false
+    /// 已拉过封面的插件平台签名：新装平台（如咪咕）后签名变化，
+    /// 封面要重拉，不能只在首次进首页拉一次（2026-12-21 用户反馈
+    /// 新安装的咪咕卡片没有图片）。
+    @State private var platformCardCoversSignature = ""
     @State private var qishuiScenes: [QishuiScene] = []
     @State private var showQishuiLogin = false
     @ObservedObject private var qishuiAPI = QishuiMusicAPI.shared
@@ -1359,7 +1362,8 @@ struct DiscoverView: View {
                     title: platformID == "applemusic" ? "Apple 推荐" : "\(short)漫游",
                     subtitle: "为你推荐 · 点开直接播放",
                     icon: "wave.3.right.circle.fill",
-                    coverURL: pluginCardCover(platformID)
+                    coverURL: pluginCardCover(platformID, 0)
+                        ?? platformCover(platformID, 0)
                         ?? platformCover(short, 0),
                     gradient: pluginCardGradient(platformID),
                     loadingKey: "pluginFM-\(platformID)",
@@ -1371,7 +1375,8 @@ struct DiscoverView: View {
                     title: platformID == "applemusic" ? "Apple 每日" : "\(short)每日",
                     subtitle: "每天更新",
                     icon: "calendar",
-                    coverURL: pluginCardCover(platformID)
+                    coverURL: pluginCardCover(platformID, 1)
+                        ?? platformCover(platformID, 1)
                         ?? platformCover(short, 1),
                     gradient: Array(pluginCardGradient(platformID).reversed()),
                     loadingKey: "pluginDaily-\(platformID)",
@@ -1383,9 +1388,31 @@ struct DiscoverView: View {
         }
     }
 
-    /// 插件卡封面：优先用它首页栏目里第一首歌的封面。
-    private func pluginCardCover(_ platformID: String) -> URL? {
-        homeShelves.first { $0.platformID == platformID }?.songs.first?.coverURL
+    /// 插件卡封面：用它首页栏目里的封面（歌曲封面优先，
+    /// 栏目只有歌单时用歌单封面），两张卡取不同图。
+    private func pluginCardCover(_ platformID: String, _ index: Int) -> URL? {
+        var urls: [URL] = []
+        var seen = Set<String>()
+        for shelf in homeShelves where shelf.platformID == platformID {
+            let shelfURLs: [URL]
+            switch shelf.kind {
+            case .songs(let songs):
+                shelfURLs = songs.compactMap(\.coverURL)
+            case .playlists(let playlists):
+                shelfURLs = playlists.compactMap(\.coverURL)
+            case .pluginPlaylists(let playlists):
+                shelfURLs = playlists.compactMap(\.coverURL)
+            case .albums(let albums):
+                shelfURLs = albums.compactMap(\.coverURL)
+            case .artists(let artists):
+                shelfURLs = artists.compactMap(\.coverURL)
+            }
+            for url in shelfURLs where seen.insert(url.absoluteString).inserted {
+                urls.append(url)
+            }
+        }
+        guard !urls.isEmpty else { return nil }
+        return urls[index % urls.count]
     }
 
     private func pluginCardGradient(_ platformID: String) -> [Color] {
@@ -1501,7 +1528,7 @@ struct DiscoverView: View {
             BodianLoginSheet()
                 .environmentObject(theme)
         }
-        .task { await loadPlatformCardCovers() }
+        .task(id: homeShelvesTaskID) { await loadPlatformCardCovers() }
     }
 
     // MARK: - 听歌模式下方栏目（同 Coda 首页货架，全平台）
@@ -2310,8 +2337,10 @@ struct DiscoverView: View {
     }
 
     private func loadPlatformCardCovers() async {
-        guard !platformCardCoversLoaded else { return }
-        platformCardCoversLoaded = true
+        await pluginRegistry.ensureReady()
+        let signature = homeShelvesTaskID
+        guard signature != platformCardCoversSignature else { return }
+        platformCardCoversSignature = signature
         let neteaseLoggedIn = auth.isLoggedIn
         let qqLoggedIn = QQMusicAuth.shared.isLoggedIn
         let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn
@@ -2340,10 +2369,17 @@ struct DiscoverView: View {
         async let apple = roamingBucket {
             await PluginPlatformRegistry.shared.recommendedSongs(platformID: "applemusic")
         }
+        // 咪咕此前不在封面预载里，卡片只能靠栏目首歌封面，
+        // 栏目没拉到就纯色没图（2026-12-21 用户反馈）。
+        async let migu = roamingBucket {
+            (try? await AdditionalCatalogSearchAPI.searchMigu(keyword: "热门", limit: 10)) ?? []
+        }
         let fetched: [(String, [Song])] = [
             ("网易云", await netease), ("QQ音乐", await qq), ("酷狗", await kugou),
             ("汽水", await qishui), ("波点", await bodian), ("酷我", await kuwo),
             ("哔哩哔哩", await bilibili), ("Apple Music", await apple),
+            ("applemusic", await apple), ("migu", await migu),
+            ("咪咕", await migu), ("咪咕音乐", await migu),
         ]
         var covers: [String: [URL]] = [:]
         for (platform, songs) in fetched {
@@ -2351,7 +2387,25 @@ struct DiscoverView: View {
             let urls = songs.compactMap(\.coverURL).filter { seen.insert($0.absoluteString).inserted }
             if !urls.isEmpty { covers[platform] = urls }
         }
-        platformCardCovers = covers
+        // 合并而不是整表替换：重拉时先保留已有封面，避免卡片闪回纯色。
+        for (key, urls) in covers { platformCardCovers[key] = urls }
+        // 其它新装插件平台：用它自己的漫游/推荐歌封面，
+        // 按平台 id 存，卡片直接按 id 取，不靠平台名对齐。
+        // 逐个补、补到就上图，不挡已拉到的封面。
+        for platform in pluginRegistry.platforms
+        where platform.enabled && platform.pluginID != nil
+            && platformCardCovers[platform.id] == nil {
+            let songs = await roamingBucket {
+                await PluginPlatformRegistry.shared.roamingSongs(platformID: platform.id)
+            }
+            var seen = Set<String>()
+            let urls = songs.compactMap(\.coverURL)
+                .filter { seen.insert($0.absoluteString).inserted }
+            if !urls.isEmpty {
+                covers[platform.id] = urls
+                platformCardCovers[platform.id] = urls
+            }
+        }
         BeansLogger.shared.log(
             "首页大卡封面：\(covers.map { "\($0.key)\($0.value.count)张" }.sorted().joined(separator: "/"))",
             level: .info)
