@@ -11,44 +11,68 @@ private enum DiscoverRoute: Hashable {
     case kugouTopList(KugouTopInfo)
     case dailySongs([Song])
     case platformDailySongs([Song], SearchProvider)
+    case pluginPlaylistSongs([Song], String)
 }
 
-/// 首页听歌模式下方的一个栏目货架（同 Coda）。
+/// 首页听歌模式下方的一个栏目货架（同 Coda：每个平台按自己插件声明的
+/// blocks 出栏目，歌曲三行一列横滑，歌单/专辑/歌手封面货架）。
 private struct HomeDiscoveryShelf: Identifiable {
+    enum Kind {
+        case songs([Song])
+        case playlists([Playlist])
+        case pluginPlaylists([PluginPlatformRegistry.PluginHomePlaylist])
+        case albums([Album])
+        case artists([Artist])
+    }
     let title: String
-    let provider: SearchProvider
-    let songs: [Song]
-    var id: String { title }
+    let platformID: String
+    let platformName: String
+    let provider: SearchProvider?
+    let kind: Kind
+    var id: String { "\(platformID)-\(title)" }
+    var isEmpty: Bool {
+        switch kind {
+        case .songs(let v): return v.isEmpty
+        case .playlists(let v): return v.isEmpty
+        case .pluginPlaylists(let v): return v.isEmpty
+        case .albums(let v): return v.isEmpty
+        case .artists(let v): return v.isEmpty
+        }
+    }
 }
 
 /// 栏目头前的平台标（同 Coda AggregateSectionHeader：平台图标 + 栏目标题）。
 private struct HomeShelfPlatformMark: View {
-    let provider: SearchProvider
-
-    private var imageName: String {
-        switch provider {
-        case .netease: return "BrandNetease"
-        case .qq: return "BrandQQ"
-        case .kugou: return "BrandKugou"
-        case .qishui: return "BrandQishui"
-        case .bilibili: return "BrandBilibili"
-        case .bodian: return ""
-        }
-    }
+    let shelf: HomeDiscoveryShelf
 
     var body: some View {
-        if imageName.isEmpty {
+        if let provider = shelf.provider, let imageName = provider.brandImageName {
+            Image(imageName)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 24, height: 24)
+                .clipShape(Circle())
+        } else if let provider = shelf.provider {
             Image(systemName: provider.icon)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 24, height: 24)
                 .background(provider.tint, in: Circle())
         } else {
-            Image(imageName)
-                .resizable()
-                .scaledToFit()
+            Text(String(shelf.platformName.prefix(1)))
+                .font(BeansFont.appFont(12, .bold))
+                .foregroundStyle(.white)
                 .frame(width: 24, height: 24)
-                .clipShape(Circle())
+                .background(platformColor, in: Circle())
+        }
+    }
+
+    private var platformColor: Color {
+        switch shelf.platformID {
+        case "applemusic": return Color(red: 0.98, green: 0.18, blue: 0.28)
+        case "kuwo": return Color(red: 1.0, green: 0.48, blue: 0.09)
+        case "migu": return Color(red: 0.92, green: 0.25, blue: 0.55)
+        default: return Color(red: 0.45, green: 0.45, blue: 0.50)
         }
     }
 }
@@ -103,6 +127,7 @@ struct DiscoverView: View {
     /// 听歌模式下方栏目（同 Coda）：近期热播/专属好歌/新歌速递/小众宝藏/偶遇心动单曲
     @State private var homeShelves: [HomeDiscoveryShelf] = []
     @State private var qqRadioStations: [QQMusicAPI.QQRadioStation] = []
+    @State private var qishuiRadioStations: [QishuiMusicAPI.RadioStation] = []
     @State private var homeShelvesLoaded = false
     @ObservedObject private var bodianAPI = BodianMusicAPI.shared
     @ObservedObject private var pluginRegistry = PluginPlatformRegistry.shared
@@ -416,6 +441,9 @@ struct DiscoverView: View {
             }
                 .environmentObject(player)
                 .environmentObject(auth)
+        case .pluginPlaylistSongs(let songs, let title):
+            PluginPlaylistSongsView(title: title, songs: songs)
+                .environmentObject(player)
         case .platformDailySongs(let songs, let provider):
             DailySongsSheet(songs: songs, source: provider) { refreshedSongs in
                 replaceDailySongs(refreshedSongs, for: provider)
@@ -1415,125 +1443,272 @@ struct DiscoverView: View {
         .task { await loadPlatformCardCovers() }
     }
 
-    // MARK: - 听歌模式下方栏目（同 Coda 首页货架）
+    // MARK: - 听歌模式下方栏目（同 Coda 首页货架，全平台）
 
-    /// 近期热播/专属好歌/新歌速递/小众宝藏（酷狗）、偶遇心动单曲（波点）、
-    /// 电台（QQ）。样式同 Coda：栏头带平台标，歌曲三行一列横向滑
-    /// （Coda MusicTrackPanel horizontalRowLimit 3），电台是封面货架。
-    /// 哪栏拉不到就不显示哪栏，不拿假内容占位；点歌直接播整栏。
+    /// 各平台栏目对照 Coda 插件 coda.home@1 blocks：
+    /// 网易云 近期热播/分地区热门/推荐歌单/新碟上架/热门歌手；
+    /// QQ 近期热播/新歌速递/推荐歌单/电台/新碟上架/热门歌手；
+    /// 酷狗 近期热播/专属好歌/新歌速递/小众宝藏/推荐歌单/新碟上架/热门歌手；
+    /// 波点 偶遇心动单曲/心动收藏相似推荐/个性化歌单/宝藏歌单库/你的主题歌单；
+    /// 汽水 电台/推荐歌单；酷我/Apple Music/咪咕等走已装插件 getHomeFeed。
+    /// 哪栏拉不到就不显示哪栏，不拿假内容占位；点歌直接播整栏，
+    /// 点歌单/专辑/歌手进对应页。栏目按「平台显示」顺序排。
     @ViewBuilder
     private var homeDiscoveryShelves: some View {
         VStack(alignment: .leading, spacing: 26) {
             ForEach(homeShelves) { shelf in
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 8) {
-                        HomeShelfPlatformMark(provider: shelf.provider)
+                        HomeShelfPlatformMark(shelf: shelf)
                         SectionHeader(title: shelf.title)
                     }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: 18) {
-                            ForEach(Array(stride(from: 0,
-                                                 to: min(shelf.songs.count, 30),
-                                                 by: 3)), id: \.self) { columnStart in
-                                VStack(alignment: .leading, spacing: 10) {
-                                    ForEach(Array(shelf.songs[columnStart..<min(columnStart + 3, shelf.songs.count)].enumerated()),
-                                            id: \.element.identityKey) { offset, song in
-                                        Button {
-                                            BeansHaptics.tap()
-                                            player.play(songs: shelf.songs,
-                                                        startAt: columnStart + offset)
-                                        } label: {
-                                            HStack(spacing: 10) {
-                                                CoverImage(url: song.coverURL, song: song,
-                                                           size: 48, cornerRadius: 10)
-                                                VStack(alignment: .leading, spacing: 3) {
-                                                    Text(song.name)
-                                                        .font(BeansFont.appFont(14, .medium))
-                                                        .foregroundStyle(Color.beansLabel)
-                                                        .lineLimit(1)
-                                                    Text(song.artists)
-                                                        .font(BeansFont.appFont(12))
-                                                        .foregroundStyle(Color.beansComment)
-                                                        .lineLimit(1)
-                                                }
-                                                Spacer(minLength: 0)
-                                            }
-                                            .frame(width: 292, alignment: .leading)
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.vertical, 3)
-                    }
-                    .beansCompatScrollClipDisabled()
+                    shelfContent(shelf)
                 }
             }
 
             if !qqRadioStations.isEmpty {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 8) {
-                        HomeShelfPlatformMark(provider: .qq)
-                        SectionHeader(title: "电台")
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 12) {
-                            ForEach(qqRadioStations.prefix(20)) { station in
-                                Button {
-                                    BeansHaptics.tap()
-                                    startQQRadio(station)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        CoverImage(url: station.coverURL,
-                                                   size: 108, cornerRadius: 16)
-                                        Text(station.name)
-                                            .font(BeansFont.appFont(12, .medium))
-                                            .foregroundStyle(Color.beansLabel)
-                                            .lineLimit(1)
-                                            .frame(width: 108, alignment: .leading)
-                                        Text("QQ电台 · 点开播放")
-                                            .font(BeansFont.appFont(11))
-                                            .foregroundStyle(Color.beansComment)
-                                            .lineLimit(1)
-                                            .frame(width: 108, alignment: .leading)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.vertical, 3)
-                    }
-                    .beansCompatScrollClipDisabled()
-                }
+                radioShelf(title: "电台", provider: .qq,
+                           stations: qqRadioStations.prefix(20).map {
+                               (name: $0.name, coverURL: $0.coverURL,
+                                subtitle: "QQ电台 · 点开播放",
+                                action: { startQQRadio($0) })
+                           })
+            }
+            if !qishuiRadioStations.isEmpty {
+                radioShelf(title: "电台", provider: .qishui,
+                           stations: qishuiRadioStations.prefix(20).map {
+                               (name: $0.name, coverURL: $0.coverURL,
+                                subtitle: "汽水电台 · 点开播放",
+                                action: { startQishuiRadio($0) })
+                           })
             }
         }
         .task { await loadHomeDiscoveryShelves() }
     }
 
+    @ViewBuilder
+    private func shelfContent(_ shelf: HomeDiscoveryShelf) -> some View {
+        switch shelf.kind {
+        case .songs(let songs):
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 18) {
+                    ForEach(Array(stride(from: 0,
+                                         to: min(songs.count, 30),
+                                         by: 3)), id: \.self) { columnStart in
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(Array(songs[columnStart..<min(columnStart + 3, songs.count)].enumerated()),
+                                    id: \.element.identityKey) { offset, song in
+                                Button {
+                                    BeansHaptics.tap()
+                                    player.play(songs: songs,
+                                                startAt: columnStart + offset)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        CoverImage(url: song.coverURL, song: song,
+                                                   size: 48, cornerRadius: 10)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(song.name)
+                                                .font(BeansFont.appFont(14, .medium))
+                                                .foregroundStyle(Color.beansLabel)
+                                                .lineLimit(1)
+                                            Text(song.artists)
+                                                .font(BeansFont.appFont(12))
+                                                .foregroundStyle(Color.beansComment)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .frame(width: 292, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+            .beansCompatScrollClipDisabled()
+        case .playlists(let playlists):
+            coverShelf(items: playlists.prefix(20).map {
+                (title: $0.name, coverURL: $0.coverURL,
+                 subtitle: $0.trackCount > 0 ? "\($0.trackCount) 首" : shelf.platformName,
+                 action: { openRoute(DiscoverRoute.playlist($0)) })
+            })
+        case .pluginPlaylists(let playlists):
+            coverShelf(items: playlists.prefix(20).map {
+                (title: $0.title, coverURL: $0.coverURL,
+                 subtitle: $0.trackCount > 0 ? "\($0.trackCount) 首" : shelf.platformName,
+                 action: { openPluginPlaylist($0) })
+            })
+        case .albums(let albums):
+            coverShelf(items: albums.prefix(20).map {
+                (title: $0.name, coverURL: $0.coverURL,
+                 subtitle: $0.artistName,
+                 action: { openRoute(DiscoverRoute.album($0)) })
+            })
+        case .artists(let artists):
+            coverShelf(items: artists.prefix(20).map {
+                (title: $0.name, coverURL: $0.coverURL,
+                 subtitle: shelf.platformName,
+                 action: { openRoute(DiscoverRoute.artist($0)) })
+            })
+        }
+    }
+
+    private func coverShelf(items: [(title: String, coverURL: URL?,
+                                     subtitle: String, action: () -> Void)]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    Button {
+                        BeansHaptics.tap()
+                        item.action()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            CoverImage(url: item.coverURL, size: 108, cornerRadius: 16)
+                            Text(item.title)
+                                .font(BeansFont.appFont(12, .medium))
+                                .foregroundStyle(Color.beansLabel)
+                                .lineLimit(1)
+                                .frame(width: 108, alignment: .leading)
+                            Text(item.subtitle)
+                                .font(BeansFont.appFont(11))
+                                .foregroundStyle(Color.beansComment)
+                                .lineLimit(1)
+                                .frame(width: 108, alignment: .leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 3)
+        }
+        .beansCompatScrollClipDisabled()
+    }
+
+    private func radioShelf(title: String, provider: SearchProvider,
+                            stations: [(name: String, coverURL: URL?,
+                                        subtitle: String, action: () -> Void)]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                HomeShelfPlatformMark(shelf: HomeDiscoveryShelf(
+                    title: title, platformID: provider.pluginPlatformID,
+                    platformName: provider.rawValue, provider: provider,
+                    kind: .songs([])))
+                SectionHeader(title: title)
+            }
+            coverShelf(items: stations.map {
+                (title: $0.name, coverURL: $0.coverURL,
+                 subtitle: $0.subtitle, action: $0.action)
+            })
+        }
+    }
+
+    private func openPluginPlaylist(_ playlist: PluginPlatformRegistry.PluginHomePlaylist) {
+        let key = "pluginPlaylist-\(playlist.id)"
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = key
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            let songs = await pluginRegistry.pluginPlaylistSongs(playlist)
+            if songs.isEmpty {
+                ToastCenter.shared.show("《\(playlist.title)》暂时没有内容")
+            } else {
+                openRoute(DiscoverRoute.pluginPlaylistSongs(songs, playlist.title))
+            }
+        }
+    }
+
     private func loadHomeDiscoveryShelves() async {
         guard !homeShelvesLoaded else { return }
         homeShelvesLoaded = true
-        async let hot = try? KugouMusicAPI.shared.cardSongs(.hot, limit: 30)
-        async let forYou = try? KugouMusicAPI.shared.cardSongs(.forYou, limit: 30)
-        async let fresh = try? KugouMusicAPI.shared.homeNewSongs(limit: 30)
-        async let gems = try? KugouMusicAPI.shared.cardSongs(.hiddenGems, limit: 30)
-        async let encounter = try? BodianMusicAPI.shared.encounterSongs(limit: 30)
-        async let radios = try? QQMusicAPI.shared.radioStations()
-        let (hotSongs, forYouSongs, freshSongs, gemSongs, encounterSongs, stations) =
-            await (hot, forYou, fresh, gems, encounter, radios)
-        let shelves: [HomeDiscoveryShelf] = [
-            HomeDiscoveryShelf(title: "近期热播", provider: .kugou, songs: hotSongs ?? []),
-            HomeDiscoveryShelf(title: "专属好歌", provider: .kugou, songs: forYouSongs ?? []),
-            HomeDiscoveryShelf(title: "新歌速递", provider: .kugou, songs: freshSongs ?? []),
-            HomeDiscoveryShelf(title: "小众宝藏", provider: .kugou, songs: gemSongs ?? []),
-            HomeDiscoveryShelf(title: "偶遇心动单曲", provider: .bodian, songs: encounterSongs ?? []),
-        ].filter { !$0.songs.isEmpty }
-        homeShelves = shelves
-        qqRadioStations = stations ?? []
+        // 全部并行拉，慢的平台不拖住其它栏目；拉不到的栏目不显示。
+        async let neteaseHome = try? NetEaseAPI.shared.homeDiscovery()
+        async let neteaseAlbums = try? NetEaseAPI.shared.newAlbums(limit: 20)
+        async let neteaseArtists = try? NetEaseAPI.shared.topArtists(limit: 20)
+        async let qqTrending = try? QQMusicAPI.shared.recommendSongs(limit: 30)
+        async let qqFresh = try? QQMusicAPI.shared.homeNewSongs(limit: 30)
+        async let qqPlaylists = try? QQMusicAPI.shared.hotPlaylists(limit: 20)
+        async let qqAlbums = try? QQMusicAPI.shared.newAlbums(limit: 20)
+        async let qqArtists = try? QQMusicAPI.shared.topArtists(limit: 20)
+        async let qqRadios = try? QQMusicAPI.shared.radioStations()
+        async let kgHot = try? KugouMusicAPI.shared.cardSongs(.hot, limit: 30)
+        async let kgForYou = try? KugouMusicAPI.shared.cardSongs(.forYou, limit: 30)
+        async let kgFresh = try? KugouMusicAPI.shared.homeNewSongs(limit: 30)
+        async let kgGems = try? KugouMusicAPI.shared.cardSongs(.hiddenGems, limit: 30)
+        async let kgPlaylists = try? KugouMusicAPI.shared.recommendPlaylists(limit: 20)
+        async let kgAlbums = try? KugouMusicAPI.shared.newAlbums(limit: 20)
+        async let kgArtists = try? KugouMusicAPI.shared.topArtists(limit: 20)
+        async let bodianHome = BodianMusicAPI.shared.homeModules()
+        async let qishuiRadios = try? QishuiMusicAPI.shared.radioStations()
+        async let qishuiPlaylists = try? QishuiMusicAPI.shared.recommendedPlaylists(limit: 20)
+        async let pluginShelves = pluginRegistry.homeShelves()
+
+        let netease = await neteaseHome
+        let bodian = await bodianHome
+        func shelf(_ title: String, _ provider: SearchProvider,
+                   _ kind: HomeDiscoveryShelf.Kind) -> HomeDiscoveryShelf {
+            HomeDiscoveryShelf(title: title, platformID: provider.pluginPlatformID,
+                               platformName: provider.rawValue,
+                               provider: provider, kind: kind)
+        }
+        var byPlatform: [String: [HomeDiscoveryShelf]] = [:]
+        byPlatform["netease"] = [
+            shelf("近期热播", .netease, .songs(netease?.trending ?? [])),
+            shelf("分地区热门", .netease, .songs(netease?.regional ?? [])),
+            shelf("推荐歌单", .netease, .playlists(netease?.playlists ?? [])),
+            shelf("新碟上架", .netease, .albums(await neteaseAlbums ?? [])),
+            shelf("热门歌手", .netease, .artists(await neteaseArtists ?? [])),
+        ]
+        byPlatform["qq"] = [
+            shelf("近期热播", .qq, .songs(await qqTrending ?? [])),
+            shelf("新歌速递", .qq, .songs(await qqFresh ?? [])),
+            shelf("推荐歌单", .qq, .playlists(await qqPlaylists ?? [])),
+            shelf("新碟上架", .qq, .albums(await qqAlbums ?? [])),
+            shelf("热门歌手", .qq, .artists(await qqArtists ?? [])),
+        ]
+        byPlatform["kugou"] = [
+            shelf("近期热播", .kugou, .songs(await kgHot ?? [])),
+            shelf("专属好歌", .kugou, .songs(await kgForYou ?? [])),
+            shelf("新歌速递", .kugou, .songs(await kgFresh ?? [])),
+            shelf("小众宝藏", .kugou, .songs(await kgGems ?? [])),
+            shelf("推荐歌单", .kugou, .playlists(await kgPlaylists ?? [])),
+            shelf("新碟上架", .kugou, .albums(await kgAlbums ?? [])),
+            shelf("热门歌手", .kugou, .artists(await kgArtists ?? [])),
+        ]
+        byPlatform["bodian"] = [
+            shelf("偶遇心动单曲", .bodian, .songs(bodian.encounter)),
+            shelf("心动收藏相似推荐", .bodian, .songs(bodian.similar)),
+            shelf("个性化歌单", .bodian, .playlists(bodian.personalPlaylists)),
+            shelf("宝藏歌单库", .bodian, .playlists(bodian.treasurePlaylists)),
+            shelf("你的主题歌单", .bodian, .playlists(bodian.themePlaylists)),
+        ]
+        byPlatform["qishui"] = [
+            shelf("推荐歌单", .qishui, .playlists(await qishuiPlaylists ?? [])),
+        ]
+        for pluginShelf in await pluginShelves {
+            let kind: HomeDiscoveryShelf.Kind = pluginShelf.songs.isEmpty
+                ? .pluginPlaylists(pluginShelf.playlists)
+                : .songs(pluginShelf.songs)
+            byPlatform[pluginShelf.platformID, default: []].append(
+                HomeDiscoveryShelf(title: pluginShelf.title,
+                                   platformID: pluginShelf.platformID,
+                                   platformName: pluginShelf.platformName,
+                                   provider: SearchProvider(
+                                       pluginPlatformID: pluginShelf.platformID),
+                                   kind: kind))
+        }
+        // 按「平台显示」顺序排平台，平台内按上面声明顺序；没排到的平台放最后。
+        let order = homeCardPlatformIDs
+        let orderedIDs = order.filter { byPlatform[$0] != nil }
+            + byPlatform.keys.filter { !order.contains($0) }.sorted()
+        homeShelves = orderedIDs.flatMap { byPlatform[$0] ?? [] }
+            .filter { !$0.isEmpty }
+        qqRadioStations = await qqRadios ?? []
+        qishuiRadioStations = await qishuiRadios ?? []
         BeansLogger.shared.log(
-            "首页栏目加载：\(shelves.map(\.title).joined(separator: "/")) 电台\(qqRadioStations.count)个",
+            "首页栏目加载：\(homeShelves.map { "\($0.platformName)·\($0.title)" }.joined(separator: "/")) QQ电台\(qqRadioStations.count)个 汽水电台\(qishuiRadioStations.count)个",
             level: .info)
     }
 
@@ -1544,6 +1719,22 @@ struct DiscoverView: View {
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
             let songs = (try? await QQMusicAPI.shared.radioSongs(id: station.id)) ?? []
+            if songs.isEmpty {
+                ToastCenter.shared.show("\(station.name)暂时没有内容")
+            } else {
+                player.play(songs: songs, startAt: 0)
+                ToastCenter.shared.show("已开启\(station.name)")
+            }
+        }
+    }
+
+    private func startQishuiRadio(_ station: QishuiMusicAPI.RadioStation) {
+        let key = "qishuiRadio-\(station.id)"
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = key
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            let songs = (try? await QishuiMusicAPI.shared.radioSongs(station)) ?? []
             if songs.isEmpty {
                 ToastCenter.shared.show("\(station.name)暂时没有内容")
             } else {
@@ -3462,6 +3653,60 @@ struct QQPlaylistSongsSheet: View {
 }
 
 // MARK: - 每日推荐全部歌曲
+
+/// 插件歌单（酷我/Apple Music 等首页栏目点开）：歌曲列表 + 播放全部/随机。
+struct PluginPlaylistSongsView: View {
+    @EnvironmentObject private var player: PlayerManager
+    let title: String
+    let songs: [Song]
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 12) {
+                    Button {
+                        BeansHaptics.tap()
+                        player.play(songs: songs, startAt: 0)
+                    } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                            .font(BeansFont.appFont(14, .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18).padding(.vertical, 10)
+                            .background(Color.beansAmber, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        BeansHaptics.tap()
+                        player.play(songs: songs.shuffled(), startAt: 0)
+                    } label: {
+                        Label("随机播放", systemImage: "shuffle")
+                            .font(BeansFont.appFont(14, .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18).padding(.vertical, 10)
+                            .background(Color.beansAmber, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 14)
+                ForEach(Array(songs.enumerated()), id: \.element.identityKey) { index, song in
+                    SongCell(song: song, showCover: true,
+                             suppressNativeCleanRowGlass: true,
+                             coverSize: 46, fixedRowHeight: 64,
+                             playbackContext: songs, playbackIndex: index) {
+                        player.play(songs: songs, startAt: index)
+                    }
+                    .padding(.horizontal, 22)
+                }
+            }
+            .padding(.bottom, 118)
+        }
+        .beansScrollIndicatorsHidden()
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
 
 struct DailySongsSheet: View {
     @EnvironmentObject private var player: PlayerManager

@@ -717,6 +717,75 @@ final class NetEaseAPI {
         return list.compactMap { $0["first"] as? String }.prefix(10).map { $0 }
     }
 
+    /// 首页栏目（同 Coda 网易云插件 coda.home@1）：近期热播 / 分地区热门 /
+    /// 推荐歌单，走 /homepage/block/page 按 block 标题归类。
+    struct HomeDiscovery {
+        var trending: [Song] = []
+        var regional: [Song] = []
+        var playlists: [Playlist] = []
+    }
+
+    func homeDiscovery() async throws -> HomeDiscovery {
+        let json = try await request("/api/homepage/block/page",
+                                     payload: ["refresh": false], crypto: "eapi")
+        let blocks = (json["data"] as? [String: Any])?["blocks"] as? [[String: Any]] ?? []
+        func title(_ ui: [String: Any]?, _ key: String) -> String? {
+            ((ui?[key] as? [String: Any])?["title"] as? String)
+        }
+        var result = HomeDiscovery()
+        var seenTrending = Set<Int>(), seenRegional = Set<Int>(), seenPlaylists = Set<Int>()
+        for block in blocks {
+            let ui = block["uiElement"] as? [String: Any]
+            let creatives = block["creatives"] as? [[String: Any]] ?? []
+            let creativeUI = creatives.first?["uiElement"] as? [String: Any]
+            let label = (title(ui, "subTitle") ?? title(ui, "mainTitle")
+                         ?? title(creativeUI, "mainTitle") ?? "")
+                .replacingOccurrences(of: " ", with: "")
+            let code = (block["blockCode"] as? String ?? "").uppercased()
+            enum Slot { case playlists, trending, regional }
+            let slot: Slot
+            if code == "HOMEPAGE_BLOCK_PLAYLIST_RCMD" || label == "推荐歌单" { slot = .playlists }
+            else if label.contains("最近的热门歌曲") || label.contains("分地区热门") { slot = .regional }
+            else if label.contains("近期云村热播") || label.contains("近期热播")
+                        || code == "HOMEPAGE_BLOCK_STYLE_RCMD" { slot = .trending }
+            else { continue }
+            for creative in creatives {
+                for resource in creative["resources"] as? [[String: Any]] ?? [] {
+                    if (resource["valid"] as? Bool) == false { continue }
+                    let type = (resource["resourceType"] as? String ?? "").lowercased()
+                    let resourceUI = resource["uiElement"] as? [String: Any]
+                    let ext = resource["resourceExtInfo"] as? [String: Any] ?? [:]
+                    if type == "list" || type == "playlist" {
+                        let rawID = resource["resourceId"]
+                        let id = (rawID as? NSNumber)?.intValue ?? Int(rawID as? String ?? "") ?? 0
+                        let name = title(resourceUI, "mainTitle") ?? ""
+                        guard id > 0, !name.isEmpty, seenPlaylists.insert(id).inserted else { continue }
+                        let image = (resourceUI?["image"] as? [String: Any])?["imageUrl"] as? String
+                        result.playlists.append(Playlist(
+                            id: id, name: name,
+                            coverURL: image.flatMap(URL.init(string:)),
+                            playCount: (ext["playCount"] as? NSNumber)?.intValue ?? 0,
+                            playlistDescription: title(resourceUI, "subTitle") ?? "",
+                            source: .netease))
+                    } else if type == "song" {
+                        let object = (ext["songData"] as? [String: Any])
+                            ?? (ext["song"] as? [String: Any])
+                        guard let object, let song = Song(json: object), !song.name.isEmpty
+                        else { continue }
+                        switch slot {
+                        case .trending where seenTrending.insert(song.id).inserted:
+                            result.trending.append(song)
+                        case .regional where seenRegional.insert(song.id).inserted:
+                            result.regional.append(song)
+                        default: break
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
     func newSongs(limit: Int = 10) async throws -> [Song] {
         let json = try await request("/api/personalized/newsong", payload: ["type": 0, "limit": limit], crypto: "weapi")
         let list = json["result"] as? [[String: Any]] ?? []

@@ -357,6 +357,122 @@ final class BodianMusicAPI: ObservableObject {
         return Array(songs(from: data["musicList"] as? [[String: Any]] ?? []).prefix(max(limit, 0)))
     }
 
+    /// 首页全部栏目（同 Coda 波点插件 coda.home@1）：偶遇心动单曲 /
+    /// 心动收藏相似推荐 / 个性化歌单 / 宝藏歌单库 / 你的主题歌单。
+    /// home/index 列模块，按 type 归类后逐个拉 home/module；
+    /// 哪栏拉不到就空着，调用方不显示。
+    struct HomeModules {
+        var encounter: [Song] = []
+        var similar: [Song] = []
+        var personalPlaylists: [Playlist] = []
+        var treasurePlaylists: [Playlist] = []
+        var themePlaylists: [Playlist] = []
+    }
+
+    func homeModules() async -> HomeModules {
+        var result = HomeModules()
+        guard let index = try? await data("service/home/index"),
+              let modules = index["moduleList"] as? [[String: Any]] else { return result }
+        // type -> 栏目；同 type 只取第一个模块（同 Coda 插件）。
+        var picked: [(type: Int, id: Int)] = []
+        var seenTypes = Set<Int>()
+        for row in modules {
+            guard let type = Self.int(row["type"]), let id = Self.int(row["id"]),
+                  [3, 4, 5, 10, 11].contains(type), seenTypes.insert(type).inserted
+            else { continue }
+            picked.append((type, id))
+        }
+        await withTaskGroup(of: (Int, [String: Any]?).self) { group in
+            for module in picked {
+                group.addTask { [self] in
+                    (module.type,
+                     try? await data("service/home/module",
+                                     [("moduleId", String(module.id))]))
+                }
+            }
+            for await (type, payload) in group {
+                guard let payload else { continue }
+                switch type {
+                case 3:
+                    result.encounter = songs(from: payload["musicList"] as? [[String: Any]] ?? [])
+                case 10:
+                    result.similar = songs(from: payload["musicList"] as? [[String: Any]] ?? [])
+                case 5:
+                    result.treasurePlaylists = (payload["songList"] as? [[String: Any]] ?? [])
+                        .compactMap { Self.homePlaylist($0) }
+                case 4:
+                    result.personalPlaylists = aiPlaylists(payload["songList"] as? [[String: Any]] ?? [])
+                case 11:
+                    result.themePlaylists = aiPlaylists(payload["songList"] as? [[String: Any]] ?? [])
+                default:
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    /// 个性化/主题歌单（AI 歌单组）：点开走 aiPlaylistDetail，
+    /// 引用编码进 Playlist.bodianID = "ai:<index>:<passRecName>"。
+    private func aiPlaylists(_ groups: [[String: Any]]) -> [Playlist] {
+        groups.enumerated().compactMap { position, group in
+            let title = Self.string(group["title"]).isEmpty
+                ? Self.string(group["passRecName"]) : Self.string(group["title"])
+            let preview = songs(from: group["songs"] as? [[String: Any]] ?? [])
+            guard !title.isEmpty, !preview.isEmpty else { return nil }
+            return Playlist(
+                id: -900_000 - position * 1_000 - (title.unicodeScalars.reduce(0) { $0 + Int($1.value) } % 997),
+                name: title, coverURL: preview.first?.coverURL,
+                trackCount: 30, source: .bodian,
+                bodianID: "ai:\(position):\(Self.string(group["passRecName"]))")
+        }
+    }
+
+    private static func homePlaylist(_ item: [String: Any]) -> Playlist? {
+        guard let id = idString(item["id"]), let number = Int(id) else { return nil }
+        let name = string(item["name"])
+        guard !name.isEmpty else { return nil }
+        let source = int(item["sourceType"]) ?? 4
+        return Playlist(
+            id: number, name: name, coverURL: coverURL(item["pic"]),
+            trackCount: int(item["musicCount"]) ?? int(item["musicCnt"]) ?? 0,
+            playCount: int(item["playNum"]) ?? 0,
+            creatorName: string(item["creatorName"]),
+            playlistDescription: string(item["description"]),
+            source: .bodian, bodianID: "list:\(id):\(source)")
+    }
+
+    /// 首页歌单点开取歌：AI 歌单走 aiPlaylistDetail，
+    /// 普通歌单走 service/playlist/<id>/musicList（同 Coda 插件）。
+    func playlistSongs(playlist: Playlist) async throws -> [Song] {
+        let ref = playlist.bodianID ?? "list:\(playlist.id):4"
+        if ref.hasPrefix("ai:") {
+            let parts = ref.dropFirst(3).split(separator: ":", maxSplits: 1).map(String.init)
+            let payload = try await data("service/home/aiPlaylistDetail", [
+                ("index", parts.first ?? "0"),
+                ("passRecName", parts.count > 1 ? parts[1] : ""),
+            ])
+            return songs(from: payload["musicList"] as? [[String: Any]] ?? [])
+        }
+        let parts = ref.split(separator: ":").map(String.init)
+        let id = parts.count > 1 ? parts[1] : String(playlist.id)
+        let source = parts.count > 2 ? parts[2] : "4"
+        var rows: [[String: Any]] = []
+        var page = 1
+        while page <= 10 {
+            let payload = try await data("service/playlist/\(id)/musicList", [
+                ("source", source), ("pn", String(page)), ("rn", "100"),
+            ])
+            let list = payload["resultList"] as? [[String: Any]]
+                ?? payload["list"] as? [[String: Any]] ?? []
+            if list.isEmpty { break }
+            rows += list
+            if list.count < 100 { break }
+            page += 1
+        }
+        return songs(from: rows)
+    }
+
     /// Personal FM / roaming batch; each call asks the server for a new one.
     func personalFM() async throws -> [Song] {
         let data = try await data("service/music/recommendList")

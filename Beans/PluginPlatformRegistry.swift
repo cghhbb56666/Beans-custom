@@ -441,10 +441,36 @@ final class PluginPlatformRegistry: ObservableObject {
         try confirmLogin(platform, value)
     }
 
+    /// 插件歌曲 -> Beans Song。酷我/咪咕 id 是数字、Beans 原生取流认，
+    /// 直接用原 id+来源；Apple Music 等受 DRM/无原生取流的用负数 id，
+    /// 靠播放器跨平台匹配在其它平台找同一首播（build42/44 已接）。
+    static func pluginSong(_ item: JSONValue, platformID: String) -> Song? {
+        guard let title = item["title"]?.string, !title.isEmpty else { return nil }
+        let artists = (item["artists"]?.array ?? [])
+            .compactMap { $0["name"]?.string ?? $0.string }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        let album = item["album"]?["name"]?.string ?? item["album"]?.string ?? ""
+        let cover = (item["coverUrl"]?.string ?? item["coverURL"]?.string)
+            .flatMap(URL.init(string:))
+        let duration = (item["durationMs"]?.double ?? 0) / 1000
+        let rawID = item["id"]?.string ?? ""
+        if platformID == "kuwo" || platformID == "migu",
+           let number = Int(rawID), number > 0 {
+            return Song(id: number, name: title, artists: artists, album: album,
+                        coverURL: cover, duration: duration,
+                        source: platformID == "kuwo" ? .kuwo : .migu)
+        }
+        var hash = 5381
+        for byte in (platformID + rawID + title).utf8 {
+            hash = ((hash << 5) &+ hash) &+ Int(byte)
+        }
+        return Song(id: -abs(hash % 2_000_000_000) - 1, name: title,
+                    artists: artists, album: album, coverURL: cover,
+                    duration: duration, source: .netease)
+    }
+
     /// 插件平台推荐歌曲（recommendations@1，如 Apple Music 首页卡）。
-    /// AM 曲目受 DRM 保护不能直播，转换成 Beans Song 后靠播放器
-    /// 跨平台匹配在其它平台找同一首播；id 用负数哈希，避免误播
-    /// 网易云同 id 的歌。
     func recommendedSongs(platformID: String) async -> [Song] {
         guard let platform = platform(id: platformID),
               platform.enabled,
@@ -456,23 +482,101 @@ final class PluginPlatformRegistry: ObservableObject {
               ),
               let items = value.array
         else { return [] }
-        return items.compactMap { item in
-            guard let title = item["title"]?.string, !title.isEmpty else { return nil }
-            let artists = (item["artists"]?.array ?? [])
-                .compactMap { $0["name"]?.string ?? $0.string }
-                .filter { !$0.isEmpty }
-                .joined(separator: " / ")
-            let album = item["album"]?["name"]?.string ?? item["album"]?.string ?? ""
-            let cover = item["coverUrl"]?.string.flatMap(URL.init(string:))
-            let duration = (item["durationMs"]?.double ?? 0) / 1000
-            var hash = 5381
-            for byte in (item["id"]?.string ?? title).utf8 {
-                hash = ((hash << 5) &+ hash) &+ Int(byte)
+        return items.compactMap { Self.pluginSong($0, platformID: platformID) }
+    }
+
+    // MARK: - 插件首页栏目（coda.home@1，同 Coda 首页货架）
+
+    struct PluginHomePlaylist: Identifiable {
+        let platformID: String
+        let title: String
+        let coverURL: URL?
+        let trackCount: Int
+        /// 原始插件条目，点开时原样交回 catalog@1.getPlaylistDetail。
+        let item: JSONValue
+        var id: String { "\(platformID)-\(item["id"]?.string ?? title)" }
+    }
+
+    struct PluginHomeShelf: Identifiable {
+        let platformID: String
+        let platformName: String
+        let title: String
+        var songs: [Song] = []
+        var playlists: [PluginHomePlaylist] = []
+        var id: String { "\(platformID)-\(title)" }
+    }
+
+    /// 已装插件平台的首页栏目：按插件声明的 blocks（slot/标题/布局）
+    /// 调 getHomeFeed。Beans 原生已供栏目的平台（网易/QQ/酷狗/汽水/
+    /// 波点/B站）跳过免重复；酷我原生只有搜索，栏目靠插件供；
+    /// Apple Music/咪咕等新装平台自动出栏目。Spotify 不加。
+    func homeShelves() async -> [PluginHomeShelf] {
+        let nativeCovered: Set<String> = ["netease", "qq", "kugou", "qishui", "bodian", "bilibili"]
+        var shelves: [PluginHomeShelf] = []
+        for platform in platforms
+        where platform.enabled && platform.pluginID != nil
+            && !nativeCovered.contains(platform.id) && platform.id != "spotify" {
+            guard let registration = registration(for: platform),
+                  registration.has("coda.home@1", "getHomeFeed"),
+                  let runtime = runtime(for: platform),
+                  let feed = try? await runtime.invoke(
+                    source: platform.id, capability: "coda.home@1",
+                    member: "getHomeFeed", []),
+                  let feedObject = feed.object
+            else { continue }
+            let blocks = registration.value("coda.home@1", "blocks")?.array ?? []
+            // 声明顺序优先；没声明 blocks 的按 feed 键名兜底出栏。
+            var ordered: [(slot: String, title: String, layout: String)] =
+                blocks.compactMap { block in
+                    guard let slot = block["slot"]?.string,
+                          let title = block["title"]?.string else { return nil }
+                    return (slot, title, block["layout"]?.string ?? "playlists")
+                }
+            if ordered.isEmpty {
+                ordered = feedObject.keys.sorted().map { ($0, $0, "songs") }
             }
-            return Song(id: -abs(hash % 2_000_000_000) - 1, name: title,
-                        artists: artists, album: album, coverURL: cover,
-                        duration: duration, source: .netease)
+            for block in ordered where block.slot != "radios" {
+                guard let items = feedObject[block.slot]?.array, !items.isEmpty
+                else { continue }
+                var shelf = PluginHomeShelf(platformID: platform.id,
+                                            platformName: platform.shortName,
+                                            title: block.title)
+                if block.layout == "songs" {
+                    shelf.songs = items.compactMap {
+                        Self.pluginSong($0, platformID: platform.id)
+                    }
+                } else {
+                    shelf.playlists = items.compactMap { item in
+                        let title = item["title"]?.string ?? item["name"]?.string ?? ""
+                        guard !title.isEmpty else { return nil }
+                        return PluginHomePlaylist(
+                            platformID: platform.id, title: title,
+                            coverURL: (item["coverUrl"]?.string
+                                       ?? item["coverURL"]?.string)
+                                .flatMap(URL.init(string:)),
+                            trackCount: item["trackCount"]?.int ?? 0,
+                            item: item)
+                    }
+                }
+                if !shelf.songs.isEmpty || !shelf.playlists.isEmpty {
+                    shelves.append(shelf)
+                }
+            }
         }
+        return shelves
+    }
+
+    /// 点开插件歌单取歌（catalog@1.getPlaylistDetail）。
+    func pluginPlaylistSongs(_ playlist: PluginHomePlaylist) async -> [Song] {
+        guard let platform = platform(id: playlist.platformID),
+              registration(for: platform)?.has("catalog@1", "getPlaylistDetail") == true,
+              let runtime = runtime(for: platform),
+              let value = try? await runtime.invoke(
+                source: platform.id, capability: "catalog@1",
+                member: "getPlaylistDetail", [playlist.item])
+        else { return [] }
+        let items = value["songs"]?.array ?? value["items"]?.array ?? value.array ?? []
+        return items.compactMap { Self.pluginSong($0, platformID: playlist.platformID) }
     }
 
     func logout(_ platform: Platform) async {

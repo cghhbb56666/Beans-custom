@@ -661,6 +661,70 @@ final class QishuiMusicAPI: ObservableObject {
             .prefix(limit))
     }
 
+    /// 电台栏目（同 Coda 汽水插件 coda.home@1 radios）：
+    /// discover/mix sub_channel_id -2 里的 radio 资源卡。
+    struct RadioStation: Identifiable, Hashable {
+        let id: String
+        let name: String
+        let coverURL: URL?
+        let flowType: Int
+        let triggerInfo: String
+    }
+
+    func radioStations(limit: Int = 20) async throws -> [RadioStation] {
+        let body = try await send(path: "/luna/pc/discover/mix", query: [
+            "aid": "386088", "app_name": "luna_pc", "device_platform": "windows",
+            "version_code": "30030000", "region": "cn",
+        ], jsonPayload: [
+            "block_type": "discover_playlist_mix", "sub_channel_id": -2,
+            "exposure_radio_list": [UInt64](),
+        ], cookie: "").0
+        guard let blocks = body["inner_block"] as? [[String: Any]] else {
+            throw QishuiError.invalidResponse
+        }
+        var seen = Set<String>()
+        var stations: [RadioStation] = []
+        for resource in blocks.flatMap({ $0["resources"] as? [[String: Any]] ?? [] }) {
+            guard Self.string(resource["type"]) == "radio",
+                  let style = resource["style"] as? [String: Any] else { continue }
+            let link = Self.string(style["link"])
+            var query: [String: String] = [:]
+            if let components = URLComponents(string: link) {
+                for item in components.queryItems ?? [] { query[item.name] = item.value ?? "" }
+            }
+            let id = Self.string(resource["resource_id"]).isEmpty
+                ? (query["queue_id"] ?? "") : Self.string(resource["resource_id"])
+            let title = Self.string(style["title"])
+            guard !id.isEmpty, !title.isEmpty, seen.insert(id).inserted else { continue }
+            let cover = (style["cover_url_list"] as? [Any])?.first
+            let coverText = Self.imageURL(cover)
+            stations.append(RadioStation(
+                id: id, name: title,
+                coverURL: coverText.isEmpty ? nil : URL(string: coverText),
+                flowType: Int(query["flow_type"] ?? "") ?? 2,
+                triggerInfo: query["trigger_info"] ?? ""))
+            if stations.count >= limit { break }
+        }
+        return stations
+    }
+
+    /// 点开电台拉歌（/luna/pc/feed/radio/tracks，同 Coda 插件）。
+    func radioSongs(_ station: RadioStation) async throws -> [Song] {
+        let body = try await signedPCPost(path: "/luna/pc/feed/radio/tracks", payload: [
+            "played_media": [[String: Any]](),
+            "radio_id": station.id,
+            "cursor": "",
+            "flow_type": station.flowType,
+            "trigger_info": station.triggerInfo,
+        ])
+        guard let items = body["items"] as? [[String: Any]] else {
+            throw QishuiError.invalidResponse
+        }
+        var seen = Set<String>()
+        return items.compactMap { Self.song(Self.trackEntity($0)) }
+            .filter { seen.insert($0.qishuiID ?? "").inserted }
+    }
+
     func playlistSongs(id: String, limit: Int) async throws -> [Song] {
         var cursor = ""
         var visited = Set<String>()

@@ -1554,6 +1554,11 @@ final class QQMusicAPI {
     }
 
     /// 未登录时使用 QQ 最新歌曲接口，避免把固定榜单伪装成账号推荐。
+    /// 新歌速递（同 Coda QQ 插件 coda.home@1 newSongs）。
+    func homeNewSongs(limit: Int = 30) async throws -> [Song] {
+        try await latestRecommendSongs(limit: limit)
+    }
+
     private func latestRecommendSongs(limit: Int) async throws -> [Song] {
         let payload: [String: Any] = [
             "comm": ["ct": 24, "cv": 0],

@@ -349,6 +349,8 @@ struct PlaylistView: View {
                 let identifier = playlist.bilibiliID ?? String(playlist.id)
                 let result = try await BilibiliAPI.shared.collection(identifier, force: force)
                 tracks = result.songs
+            } else if playlist.source == .bodian {
+                tracks = try await BodianMusicAPI.shared.playlistSongs(playlist: playlist)
             } else if playlist.source == .kuwo || playlist.source == .migu {
                 tracks = try await AdditionalCatalogSearchAPI.playlistSongs(source: playlist.source, id: playlist.id)
             } else {
