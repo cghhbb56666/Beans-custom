@@ -8,10 +8,10 @@ enum CrossPlatformLyricFallback {
 static func lyric(for song: Song) async -> String? {
 let keyword = "\(song.name) \(song.artists)"
 .trimmingCharacters(in:.whitespacesAndNewlines)
-guard!song.name.trimmingCharacters(in:.whitespaces).isEmpty else { return nil}
+guard !song.name.trimmingCharacters(in:.whitespaces).isEmpty else { return nil}
 
 // 依次试网易云 / QQ / 酷狗（跳过歌曲本身所在的平台，那边已经没歌词了）。
-if song.source!=.netease,
+if song.source != .netease,
 let candidates = try? await NetEaseAPI.shared.search(keyword: keyword, limit: 10),
 let match = bestMatch(in: candidates, for: song),
 let raw = try? await NetEaseAPI.shared.lyric(id: match.id),
@@ -19,7 +19,7 @@ isUsable(raw) {
 BeansLogger.shared.log("歌词兜底：\(song.name) 用网易云同名歌词", level:.info)
 return raw
 }
-if song.source!=.qq,
+if song.source != .qq,
 let candidates = try? await QQMusicAPI.shared.searchSongs(keyword: keyword, limit: 10),
 let match = bestMatch(in: candidates, for: song),
 let mid = match.qqMid,
@@ -28,7 +28,7 @@ isUsable(raw) {
 BeansLogger.shared.log("歌词兜底：\(song.name) 用 QQ 同名歌词", level:.info)
 return raw
 }
-if song.source!=.kugou,
+if song.source != .kugou,
 let candidates = try? await KugouMusicAPI.shared.searchSongs(keyword: keyword, limit: 10),
 let match = bestMatch(in: candidates, for: song),
 let hash = match.kugouHash {
@@ -55,7 +55,7 @@ let targetArtists = artistTokens(song.artists)
 var best: (song: Song, score: Int)?
 for candidate in candidates {
 let name = normalized(candidate.name)
-guard!name.isEmpty else { continue}
+guard !name.isEmpty else { continue}
 var score = 0
 if name == targetName {
 score += 4
@@ -65,8 +65,8 @@ score += 2
 continue
 }
 let artists = artistTokens(candidate.artists)
-if!targetArtists.isEmpty &&!artists.isEmpty {
-if!targetArtists.intersection(artists).isEmpty {
+if !targetArtists.isEmpty && !artists.isEmpty {
+if !targetArtists.intersection(artists).isEmpty {
 score += 3
 } else {
 // 歌手完全对不上，多半是同名不同歌，不要。
