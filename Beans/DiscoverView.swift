@@ -1860,7 +1860,7 @@ struct DiscoverView: View {
                         .font(BeansFont.appFont(17, .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text("融合 网易云 + QQ + 酷狗 + 汽水 + 波点 + 酷我")
+                    Text(aggregateRoamingLoading ? "正在拉各平台的歌，最多等 3 秒…" : "融合 网易云 + QQ + 酷狗 + 汽水 + 波点 + 酷我")
                         .font(BeansFont.appFont(13, .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1891,9 +1891,10 @@ struct DiscoverView: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.98))
+        .buttonStyle(.plain)
+        .accessibilityLabel("跨平台聚合漫游，点开直接播放")
         // 不用 .disabled 锁死：加载中再点也要有提示，免得看着像点不动
-        // （2026-12-20 build36 用户反馈聚合漫游还是点不动）。
+        // （2026-12-20 build36/37 用户反馈聚合漫游还是点不动）。
     }
 
     /// 波点漫游：登录了用私人漫游，没登录/拉不到就用波点首页推荐兜底，
@@ -1997,7 +1998,7 @@ struct DiscoverView: View {
     /// 点下立刻给提示；音质走各平台原有取流逻辑，不降音质。
     private func startAggregateRoaming() {
         guard !aggregateRoamingLoading else {
-            ToastCenter.shared.show("聚合漫游正在开启…")
+            ToastCenter.shared.show("聚合漫游正在开启…", duration: 4)
             return
         }
         let neteaseLoggedIn = auth.isLoggedIn
@@ -2009,36 +2010,54 @@ struct DiscoverView: View {
         aggregateRoamingGeneration += 1
         let generation = aggregateRoamingGeneration
         BeansHaptics.tap()
-        ToastCenter.shared.show("正在开启聚合漫游…")
-        // 看门狗：万一哪一步卡住，12 秒后自动解锁，按钮不会一直点不动。
+        // 提示留够时间盖住等待（旧版 2.2 秒就消失、要等 5 秒，
+        // 用户看着像点不动，2026-12-20 build37 反馈）。
+        ToastCenter.shared.show("正在开启聚合漫游…", duration: 5)
+        // 看门狗：万一哪一步卡住，8 秒后自动解锁，按钮不会一直点不动。
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
             if aggregateRoamingGeneration == generation {
                 aggregateRoamingLoading = false
             }
         }
+        // 首页已加载的歌先记下：各平台都拉不到时用它兜底播放，
+        // 不让点下去毫无结果。
+        let fallbackSongs = homeShelves.flatMap(\.songs) + dailySongs
         Task { @MainActor in
-            defer { aggregateRoamingLoading = false }
-            async let neteaseSongs = roamingBucket {
+            defer {
+                if aggregateRoamingGeneration == generation {
+                    aggregateRoamingLoading = false
+                }
+            }
+            // 每平台最多等 3 秒（并行），慢的跳过，不拖住整条。
+            async let neteaseSongs = roamingBucket(timeoutSeconds: 3) {
                 neteaseLoggedIn ? ((try? await NetEaseAPI.shared.personalFM(limit: 9)) ?? []) : []
             }
-            async let qqSongs = roamingBucket {
+            async let qqSongs = roamingBucket(timeoutSeconds: 3) {
                 qqLoggedIn ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 20)) ?? []) : []
             }
-            async let kugouSongs = roamingBucket {
+            async let kugouSongs = roamingBucket(timeoutSeconds: 3) {
                 kugouLoggedIn ? ((try? await KugouMusicAPI.shared.personalFM(limit: 9)) ?? []) : []
             }
-            async let qishuiSongs = roamingBucket {
+            async let qishuiSongs = roamingBucket(timeoutSeconds: 3) {
                 qishuiLoggedIn ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
             }
-            async let bodianSongs = roamingBucket {
+            async let bodianSongs = roamingBucket(timeoutSeconds: 3) {
                 await bodianRoamingSongs(loggedIn: bodianLoggedIn)
             }
-            async let kuwoSongs = roamingBucket {
+            async let kuwoSongs = roamingBucket(timeoutSeconds: 3) {
                 await kuwoRoamingSongs()
             }
-            let buckets = await [neteaseSongs, qqSongs, kugouSongs, qishuiSongs, bodianSongs, kuwoSongs]
-                .filter { !$0.isEmpty }
+            let named: [(String, [Song])] = [
+                ("网易云", await neteaseSongs), ("QQ", await qqSongs),
+                ("酷狗", await kugouSongs), ("汽水", await qishuiSongs),
+                ("波点", await bodianSongs), ("酷我", await kuwoSongs),
+            ]
+            BeansLogger.shared.log(
+                "聚合漫游各平台返回：\(named.map { "\($0.0)\($0.1.count)首" }.joined(separator: "/")) 登录 网易\(neteaseLoggedIn)/QQ\(qqLoggedIn)/酷狗\(kugouLoggedIn)/汽水\(qishuiLoggedIn)/波点\(bodianLoggedIn)",
+                level: .info)
+            let buckets = named.map(\.1).filter { !$0.isEmpty }
+            let contributed = named.filter { !$0.1.isEmpty }.map(\.0)
             var seen = Set<String>()
             var mixed: [Song] = []
             let maxCount = buckets.map(\.count).max() ?? 0
@@ -2052,11 +2071,16 @@ struct DiscoverView: View {
                     }
                 }
             }
-            if mixed.isEmpty {
-                ToastCenter.shared.show("聚合漫游暂时没有推荐")
-            } else {
+            if !mixed.isEmpty {
                 player.play(songs: mixed, startAt: 0)
-                ToastCenter.shared.show("已开启聚合漫游")
+                ToastCenter.shared.show("已开启聚合漫游（\(contributed.joined(separator: "+"))）", duration: 4)
+            } else if !fallbackSongs.isEmpty {
+                var fallbackSeen = Set<String>()
+                let fallback = fallbackSongs.filter { fallbackSeen.insert($0.identityKey).inserted }
+                player.play(songs: Array(fallback.shuffled().prefix(60)), startAt: 0)
+                ToastCenter.shared.show("聚合漫游各平台没返回，先播首页推荐", duration: 5)
+            } else {
+                ToastCenter.shared.show("聚合漫游没拉到歌，确认各平台已登录再点一次", duration: 5)
             }
         }
     }

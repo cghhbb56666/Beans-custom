@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -340,7 +341,7 @@ private struct PlatformPluginSourceSheet: View {
         Task { @MainActor in
             defer { installingID = nil }
             do {
-                let name = try await PlatformPluginStore.install(from: url)
+                let name = try await PlatformPluginStore.install(from: url, expectedSHA256: entry.sha256)
                 statusText = "已导入平台插件：\(name)"
                 onInstalled(name)
             } catch {
@@ -361,6 +362,7 @@ struct PlatformPluginSourceEntry: Identifiable {
     let version: String
     let description: String
     let url: String
+    let sha256: String
 }
 
 /// 平台插件本地存储：导入的 .codaplugin 存 Documents/PlatformPlugins。
@@ -399,12 +401,69 @@ enum PlatformPluginStore {
         return destination.deletingPathExtension().lastPathComponent
     }
 
+    /// GitHub raw 在国内 5G 常直连失败（2026-12-20 用户截图「错误的 URL」，
+    /// 地址本身有效）。raw 地址自动改走 jsDelivr 镜像（同一仓库内容），
+    /// 镜像都失败再试原地址；插件文件另用源里给的 sha256 校验。
+    static func candidateURLs(for url: URL) -> [URL] {
+        var candidates: [URL] = []
+        if url.host == "raw.githubusercontent.com" {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if parts.count >= 4 {
+                let owner = parts[0], repo = parts[1], branch = parts[2]
+                let path = parts[3...].joined(separator: "/")
+                for host in ["cdn.jsdelivr.net", "fastly.jsdelivr.net"] {
+                    if let mirror = URL(string: "https://\(host)/gh/\(owner)/\(repo)@\(branch)/\(path)") {
+                        candidates.append(mirror)
+                    }
+                }
+            }
+        }
+        if !candidates.contains(url) { candidates.append(url) }
+        return candidates
+    }
+
+    private static func fetchData(from url: URL) async throws -> Data {
+        var lastError: Error?
+        for candidate in candidateURLs(for: url) {
+            do {
+                var request = URLRequest(url: candidate)
+                request.timeoutInterval = 12
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                                 forHTTPHeaderField: "User-Agent")
+                request.setValue("application/json, */*", forHTTPHeaderField: "Accept")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw NSError(domain: "PlatformPlugin", code: http.statusCode,
+                                  userInfo: [NSLocalizedDescriptionKey: "\(candidate.host ?? "服务器") 返回 \(http.statusCode)"])
+                }
+                guard !data.isEmpty else {
+                    throw NSError(domain: "PlatformPlugin", code: -2,
+                                  userInfo: [NSLocalizedDescriptionKey: "\(candidate.host ?? "服务器") 返回空内容"])
+                }
+                return data
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? NSError(domain: "PlatformPlugin", code: -1,
+                                   userInfo: [NSLocalizedDescriptionKey: "网络拉不到插件源"])
+    }
+
     @discardableResult
-    static func install(from url: URL) async throws -> String {
-        let (data, response) = try await URLSession.shared.data(from: url)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw NSError(domain: "PlatformPlugin", code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey: "服务器返回 \(http.statusCode)"])
+    static func install(from url: URL, expectedSHA256: String = "") async throws -> String {
+        let data = try await fetchData(from: url)
+        // .codaplugin 是 zip 包；拉到网页/错误页时别存成假插件。
+        guard data.count > 4, data[0] == 0x50, data[1] == 0x4B else {
+            throw NSError(domain: "PlatformPlugin", code: -3,
+                          userInfo: [NSLocalizedDescriptionKey: "下载到的不是插件文件"])
+        }
+        if !expectedSHA256.isEmpty {
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard digest.lowercased() == expectedSHA256.lowercased() else {
+                throw NSError(domain: "PlatformPlugin", code: -4,
+                              userInfo: [NSLocalizedDescriptionKey: "插件文件校验不通过，已丢弃"])
+            }
         }
         var fileName = url.lastPathComponent
         if !fileName.lowercased().hasSuffix(".codaplugin") {
@@ -416,7 +475,7 @@ enum PlatformPluginStore {
     }
 
     static func fetchSourceEntries(from url: URL) async throws -> [PlatformPluginSourceEntry] {
-        let (data, _) = try await URLSession.shared.data(from: url)
+        let data = try await fetchData(from: url)
         let object = try JSONSerialization.jsonObject(with: data)
         let root = object as? [String: Any] ?? [:]
         let plugins = root["plugins"] as? [[String: Any]] ?? []
@@ -434,7 +493,8 @@ enum PlatformPluginStore {
                 name: name,
                 version: item["version"] as? String ?? "",
                 description: item["description"] as? String ?? "",
-                url: downloadURL
+                url: downloadURL,
+                sha256: item["sha256"] as? String ?? ""
             )
         }
     }
