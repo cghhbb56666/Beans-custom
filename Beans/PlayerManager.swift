@@ -1014,13 +1014,27 @@ final class PlayerManager: NSObject, ObservableObject {
                         )
                     }
                 } else if song.source == .qq, let mid = song.qqMid {
-                    let officialResult = try? await QQMusicAPI.shared.songURLResult(
+                    // build34：官方登录态 vkey 与 QQ 公开线(RS01 母带档)并行探测。
+                    // 官方 RS01 优先；官方只拿到低档时用公开线母带，不降音质。
+                    async let officialTask = QQMusicAPI.shared.songURLResult(
                         songmid: mid,
                         mediaMid: song.qqMediaMid,
                         quality: quality
                     )
-                    urlString = officialResult?.url
-                    qqOfficialBR = officialResult?.br
+                    async let publicTask = PublicMasterLines.qqMasterURL(
+                        songmid: mid,
+                        numericID: song.id
+                    )
+                    let officialResult = try? await officialTask
+                    let publicMaster = await publicTask
+                    if officialResult?.br == "RS01" || publicMaster == nil {
+                        urlString = officialResult?.url
+                        qqOfficialBR = officialResult?.br
+                    } else {
+                        urlString = publicMaster
+                        qqOfficialBR = "RS01"
+                        BeansLogger.shared.log("QQ 用公开线母带（官方档=\(officialResult?.br ?? "无")）", level: .info)
+                    }
                     attemptedQQOfficialBRs = officialResult?.attemptedBRs ?? []
                     if urlString == nil {
                         (urlString, resolvedThirdParty) = await qqFallback(
@@ -1161,6 +1175,9 @@ final class PlayerManager: NSObject, ObservableObject {
     ) async -> (String?, UnblockService.Resolved?) {
         var urlString: String?
         var resolved: UnblockService.Resolved?
+        // build34：jymaster 解析线与官方逐档并行探测，母带优先不降音质。
+        let parserTask = Task { await PublicMasterLines.neteaseMasterURL(id: song.id) }
+        var hitTier: BeansAudioQuality?
         // 逐档降级：Master 拿不到就试 Hi-Res/无损/极高……直到标准，
         // 不能只跳标准一档（标准也可能无地址而中间档有）。
         for tier in quality.fallbackChain {
@@ -1172,8 +1189,15 @@ final class PlayerManager: NSObject, ObservableObject {
             }
             if let u = info.url, !u.isEmpty {
                 urlString = u
+                hitTier = tier
                 break
             }
+        }
+        if hitTier != .master, let parserMaster = await parserTask.value {
+            BeansLogger.shared.log("网易用解析线 jymaster（官方档=\(hitTier?.rawValue ?? "无")）", level: .info)
+            urlString = parserMaster
+        } else {
+            parserTask.cancel()
         }
         if urlString == nil, enableUnblock {
             resolved = await UnblockService.resolve(
