@@ -80,7 +80,7 @@ enum PublicMasterLines {
             URLQueryItem(name: "level", value: "jymaster"),
         ]
         guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 6)
+        var request = URLRequest(url: url, timeoutInterval: 4)
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         guard let (data, _) = try? await URLSession.shared.data(for: request),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -144,7 +144,7 @@ enum PublicMasterLines {
                         URLQueryItem(name: "level", value: level),
                     ]
                     guard let url = components?.url else { return nil }
-                    var request = URLRequest(url: url, timeoutInterval: 6)
+                    var request = URLRequest(url: url, timeoutInterval: 4)
                     request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
                     guard let (data, _) = try? await URLSession.shared.data(for: request),
                           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -184,7 +184,7 @@ enum PublicMasterLines {
             }
             components?.queryItems = items
             guard let url = components?.url else { continue }
-            var request = URLRequest(url: url, timeoutInterval: 5)
+            var request = URLRequest(url: url, timeoutInterval: 3)
             request.setValue("https://music.migu.cn/", forHTTPHeaderField: "Referer")
             request.setValue("0146921", forHTTPHeaderField: "channel")
             request.setValue(
@@ -216,7 +216,7 @@ enum PublicMasterLines {
             URLQueryItem(name: "device_platform", value: "web"),
         ]
         guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 6)
+        var request = URLRequest(url: url, timeoutInterval: 4)
         request.setValue(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
             forHTTPHeaderField: "User-Agent")

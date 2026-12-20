@@ -1005,18 +1005,24 @@ final class PlayerManager: NSObject, ObservableObject {
                         urlString = (try? await QishuiAPI.shared.playbackURL(for: song))?.absoluteString
                     }
                 } else if song.source == .kugou {
+                    // build43（用户 2026-12-20「要」Soda 解析）：Soda 酷狗线
+                    // 与官方并行跑，官方拿到最高档优先用官方；官方拿不到
+                    // 直接用已在跑的 Soda 线，不再先等第三方音源慢慢超时。
+                    let sodaTask: Task<String?, Never>? = song.kugouHash.flatMap { hash in
+                        hash.isEmpty ? nil : Task { await PublicMasterLines.kugouLosslessURL(hash: hash) }
+                    }
                     urlString = try? await KugouMusicAPI.shared.songURL(song: song, quality: quality)
+                    if urlString == nil, let sodaTask {
+                        urlString = await sodaTask.value
+                    } else {
+                        sodaTask?.cancel()
+                    }
                     if urlString == nil {
                         resolvedThirdParty = await kugouFallback(
                             song: song,
                             thirdPartyQuality: thirdPartyQuality,
                             enableUnblock: enableUnblock
                         )
-                    }
-                    if urlString == nil, resolvedThirdParty == nil,
-                       let hash = song.kugouHash, !hash.isEmpty {
-                        // Soda 酷狗解析线（无损封顶）：官方与音源都拿不到才兜底。
-                        urlString = await PublicMasterLines.kugouLosslessURL(hash: hash)
                     }
                 } else if song.source == .qq, let mid = song.qqMid {
                     // build34：官方登录态 vkey 与 QQ 公开线(RS01 母带档)并行探测。
@@ -1059,6 +1065,11 @@ final class PlayerManager: NSObject, ObservableObject {
                         strict: strictUnlock
                     )
                 } else if song.source == .qishui {
+                    // build43：Soda seo 线与汽水官方并行预跑，官方/音源都
+                    // 拿不到时直接用现成结果，不再串行多等一轮。
+                    let seoTask: Task<String?, Never>? = song.qishuiID.flatMap { trackID in
+                        trackID.isEmpty ? nil : Task { await PublicMasterLines.qishuiSeoURL(trackID: trackID) }
+                    }
                     do {
                         urlString = (try await QishuiAPI.shared.playbackURL(for: song))?.absoluteString
                     } catch {
@@ -1071,10 +1082,10 @@ final class PlayerManager: NSObject, ObservableObject {
                             strict: strictUnlock
                         )
                     }
-                    if urlString == nil, resolvedThirdParty == nil,
-                       let trackID = song.qishuiID, !trackID.isEmpty {
-                        // Soda 汽水 seo 线（high 封顶，只认完整时长）：最后兜底。
-                        urlString = await PublicMasterLines.qishuiSeoURL(trackID: trackID)
+                    if urlString == nil, resolvedThirdParty == nil, let seoTask {
+                        urlString = await seoTask.value
+                    } else {
+                        seoTask?.cancel()
                     }
                 } else if song.source == .bodian {
                     do {
@@ -1090,25 +1101,23 @@ final class PlayerManager: NSObject, ObservableObject {
                         )
                     }
                 } else if song.source == .kuwo || song.source == .migu {
-                    // 没启用第三方音源时别白等解析，直接走解析线，
-                    // 免得酷我漫游加载半天还播不了（2026-12-20 用户反馈）。
-                    if enableUnblock {
+                    // build43（用户 2026-12-20「要」Soda 解析）：Soda 酷我
+                    // 解析线 / 咪咕官方线排到第三方音源前面，先拿到先播，
+                    // 不再等音源超时才轮到它；拿不到再走音源。
+                    if song.source == .kuwo {
+                        urlString = await PublicMasterLines.kuwoLosslessURL(id: song.id)
+                    } else if let copyrightID = song.miguCopyrightId, !copyrightID.isEmpty {
+                        urlString = await PublicMasterLines.miguURL(
+                            copyrightID: copyrightID,
+                            contentID: nil
+                        )
+                    }
+                    if urlString == nil, enableUnblock {
                         resolvedThirdParty = await resolveThirdParty(
                             song: song,
                             quality: thirdPartyQuality,
                             strict: strictUnlock
                         )
-                    }
-                    if resolvedThirdParty == nil {
-                        // Soda 酷我解析线 / 咪咕官方线：音源拿不到才兜底。
-                        if song.source == .kuwo {
-                            urlString = await PublicMasterLines.kuwoLosslessURL(id: song.id)
-                        } else if let copyrightID = song.miguCopyrightId, !copyrightID.isEmpty {
-                            urlString = await PublicMasterLines.miguURL(
-                                copyrightID: copyrightID,
-                                contentID: nil
-                            )
-                        }
                     }
                     if urlString == nil, resolvedThirdParty == nil,
                        let matched = await matchNetEaseSong(
