@@ -54,6 +54,10 @@ struct PlatformPluginSheet: View {
                         }
                     }
 
+                    Text("卸载平台：长按装了插件的那一行，点「卸载插件」。内置平台不能卸载，不想显示就关掉它右边的开关。")
+                        .font(BeansFont.appFont(12))
+                        .foregroundStyle(Color.beansComment)
+
                     sectionTitle("安装插件")
                     card {
                         installRow(icon: "doc.badge.plus", title: "从文件安装…") {

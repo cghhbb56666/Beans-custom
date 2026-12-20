@@ -203,16 +203,28 @@ actor BilibiliAPI {
         }
         return Array(results.prefix(limit))
     }
+    /// 哔哩是视频站：没登录时热门里大量几十秒短视频，不是正经音乐
+    /// （2026-12-21 用户反馈）。首页推荐只留两分钟以上的内容。
+    nonisolated static func isMusicLength(_ song: Song) -> Bool {
+        song.duration >= 120
+    }
+    private func rowDuration(_ item: [String: Any]) -> Double {
+        Self.text(item["duration"]).split(separator: ":")
+            .reduce(0.0) { $0 * 60 + (Double($1) ?? 0) }
+    }
+
     func recommendedPlaylists(limit: Int = 18, category: String = "music") async throws -> [Playlist] {
         // 音乐榜 ranking/v2 容易被风控（-352）拉不到，拉不到就用热门兜底，
         // 不让哔哩推荐整栏空着（2026-12-21 用户反馈没有推荐内容）。
         if category != "popular",
            let data = try? await get("/x/web-interface/ranking/v2", ["rid":"3","type":"all"], signed:true, identity:true, ttl:1800) {
-            let rows = Array((data["list"] as? [[String: Any]] ?? []).prefix(limit))
+            let rows = Array((data["list"] as? [[String: Any]] ?? [])
+                .filter { rowDuration($0) >= 120 }.prefix(limit))
             if !rows.isEmpty { return rows.map { playlist($0) } }
         }
-        let data = try await get("/x/web-interface/popular", ["pn":"1","ps":String(min(limit,50))], identity:true, ttl:1800)
-        return Array((data["list"] as? [[String: Any]] ?? []).prefix(limit)).map { playlist($0) }
+        let data = try await get("/x/web-interface/popular", ["pn":"1","ps":"50"], identity:true, ttl:1800)
+        return Array((data["list"] as? [[String: Any]] ?? [])
+            .filter { rowDuration($0) >= 120 }.prefix(limit)).map { playlist($0) }
     }
     func popularVideos(page: Int, force: Bool = false) async throws -> (videos: [BilibiliFeedVideo], hasMore: Bool) {
         let data = try await get("/x/web-interface/popular", ["pn": String(max(1, page)), "ps": "20"], identity: true, ttl: force ? 0 : 900)
@@ -231,13 +243,15 @@ actor BilibiliAPI {
     func recommendedSongs(limit: Int = 30) async throws -> [Song] {
         // 音乐榜优先；被风控/拉不到时用热门视频兜底，不空着。
         if let data = try? await get("/x/web-interface/ranking/v2", ["rid":"3","type":"all"], signed:true, identity:true, ttl:1800) {
-            let songs = Array((data["list"] as? [[String:Any]] ?? []).prefix(limit)).compactMap { song($0) }
+            let songs = Array((data["list"] as? [[String:Any]] ?? [])
+                .compactMap { song($0) }.filter { Self.isMusicLength($0) }
+                .prefix(limit))
             if !songs.isEmpty { return songs }
         }
         var songs: [Song] = []
-        for page in 1...2 where songs.count < limit {
+        for page in 1...3 where songs.count < limit {
             let result = try await popularVideos(page: page)
-            songs += result.videos.map(\.song)
+            songs += result.videos.map(\.song).filter { Self.isMusicLength($0) }
             if !result.hasMore { break }
         }
         return Array(songs.prefix(limit))

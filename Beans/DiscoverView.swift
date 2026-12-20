@@ -132,7 +132,7 @@ struct DiscoverView: View {
     @State private var homeShelves: [HomeDiscoveryShelf] = []
     @State private var qqRadioStations: [QQMusicAPI.QQRadioStation] = []
     @State private var qishuiRadioStations: [QishuiMusicAPI.RadioStation] = []
-    @State private var homeShelvesLoaded = false
+    @State private var homeShelvesSignature: String?
     @ObservedObject private var bodianAPI = BodianMusicAPI.shared
     @ObservedObject private var pluginRegistry = PluginPlatformRegistry.shared
     @State private var showHomePlatformMenu = false
@@ -1334,8 +1334,10 @@ struct DiscoverView: View {
         }
     }
 
-    /// 插件平台大卡（Apple Music 等）：装了插件才出现，顺序跟
-    /// 「平台显示」统一顺序走。酷我卡也归到这里统一排。
+    /// 插件平台大卡：装了哪个平台就自动出哪张卡（咪咕等新装平台
+    /// 也一样，2026-12-21 用户反馈装了咪咕卡片不自动出来——此前
+    /// 这里只写死了酷我/Apple Music，其它平台直接 EmptyView）。
+    /// 顺序跟「平台显示」统一顺序走；酷我卡也归到这里统一排。
     @ViewBuilder
     private func pluginPlatformCards(_ platformID: String) -> some View {
         switch platformID {
@@ -1351,22 +1353,71 @@ struct DiscoverView: View {
                 large: true,
                 platform: "酷我"
             ) { startKuwoRoaming() }
-        case "applemusic":
-            if pluginRegistry.platform(id: "applemusic")?.enabled == true {
+        default:
+            if let platform = pluginRegistry.platform(id: platformID),
+               platform.enabled, platform.pluginID != nil {
+                let short = platform.shortName
                 neteaseRecommendationCard(
-                    title: "Apple 推荐",
+                    title: platformID == "applemusic" ? "Apple 推荐" : "\(short)漫游",
                     subtitle: "为你推荐 · 点开直接播放",
-                    icon: "heart.circle.fill",
-                    coverURL: platformCover("Apple Music", 0),
-                    gradient: [Color(red: 0.98, green: 0.18, blue: 0.28), Color(red: 0.85, green: 0.25, blue: 0.45)],
-                    loadingKey: "appleFM",
+                    icon: "wave.3.right.circle.fill",
+                    coverURL: pluginCardCover(platformID)
+                        ?? platformCover(short, 0),
+                    gradient: pluginCardGradient(platformID),
+                    loadingKey: "pluginFM-\(platformID)",
                     emphasized: true,
                     large: true,
-                    platform: "Apple"
-                ) { startAppleMusicRoaming() }
+                    platform: short
+                ) { startPluginRoaming(platformID) }
+                neteaseRecommendationCard(
+                    title: platformID == "applemusic" ? "Apple 每日" : "\(short)每日",
+                    subtitle: "每天更新",
+                    icon: "calendar",
+                    coverURL: pluginCardCover(platformID)
+                        ?? platformCover(short, 1),
+                    gradient: Array(pluginCardGradient(platformID).reversed()),
+                    loadingKey: "pluginDaily-\(platformID)",
+                    emphasized: true,
+                    large: true,
+                    platform: short
+                ) { startPluginRoaming(platformID) }
             }
-        default:
-            EmptyView()
+        }
+    }
+
+    /// 插件卡封面：优先用它首页栏目里第一首歌的封面。
+    private func pluginCardCover(_ platformID: String) -> URL? {
+        homeShelves.first { $0.platformID == platformID }?.songs.first?.coverURL
+    }
+
+    private func pluginCardGradient(_ platformID: String) -> [Color] {
+        if platformID == "applemusic" {
+            return [Color(red: 0.98, green: 0.18, blue: 0.28),
+                    Color(red: 0.85, green: 0.25, blue: 0.45)]
+        }
+        let palettes: [[Color]] = [
+            [Color(red: 0.98, green: 0.45, blue: 0.20), Color(red: 0.85, green: 0.25, blue: 0.45)],
+            [Color(red: 0.10, green: 0.65, blue: 0.55), Color(red: 0.15, green: 0.45, blue: 0.85)],
+            [Color(red: 0.55, green: 0.35, blue: 0.98), Color(red: 0.35, green: 0.20, blue: 0.85)],
+            [Color(red: 0.95, green: 0.55, blue: 0.10), Color(red: 0.90, green: 0.30, blue: 0.25)],
+        ]
+        let seed = platformID.utf8.reduce(0) { $0 + Int($1) }
+        return palettes[seed % palettes.count]
+    }
+
+    private func startPluginRoaming(_ platformID: String) {
+        let key = "pluginFM-\(platformID)"
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = key
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            let songs = await pluginRegistry.roamingSongs(platformID: platformID)
+            if songs.isEmpty {
+                let name = pluginRegistry.platform(id: platformID)?.name ?? platformID
+                ToastCenter.shared.show("\(name)暂时没有推荐，确认插件页已登录")
+            } else {
+                player.play(songs: songs, startAt: 0)
+            }
         }
     }
 
@@ -1457,6 +1508,14 @@ struct DiscoverView: View {
     /// 汽水 电台/推荐歌单；酷我/Apple Music/咪咕等走已装插件 getHomeFeed。
     /// 哪栏拉不到就不显示哪栏，不拿假内容占位；点歌直接播整栏，
     /// 点歌单/专辑/歌手进对应页。栏目按「平台显示」顺序排。
+    /// 插件平台就绪/新装/卸载后签名变化，栏目自动重拉，
+    /// 不再出现装了平台首页下面却没它的栏目。
+    private var homeShelvesTaskID: String {
+        pluginRegistry.platforms
+            .map { "\($0.id):\($0.enabled):\($0.runtimeReady)" }
+            .joined(separator: ",")
+    }
+
     @ViewBuilder
     private var homeDiscoveryShelves: some View {
         VStack(alignment: .leading, spacing: 26) {
@@ -1487,7 +1546,7 @@ struct DiscoverView: View {
                            })
             }
         }
-        .task { await loadHomeDiscoveryShelves() }
+        .task(id: homeShelvesTaskID) { await loadHomeDiscoveryShelves() }
     }
 
     @ViewBuilder
@@ -1625,8 +1684,10 @@ struct DiscoverView: View {
     }
 
     private func loadHomeDiscoveryShelves() async {
-        guard !homeShelvesLoaded else { return }
-        homeShelvesLoaded = true
+        let signature = homeShelvesTaskID
+        guard signature != homeShelvesSignature else { return }
+        homeShelvesSignature = signature
+        pluginRegistry.loadIfNeeded()
         // 全部并行拉，慢的平台不拖住其它栏目；拉不到的栏目不显示。
         async let neteaseHome = try? NetEaseAPI.shared.homeDiscovery()
         async let neteaseAlbums = try? NetEaseAPI.shared.newAlbums(limit: 20)
@@ -1701,7 +1762,8 @@ struct DiscoverView: View {
         let biliRecommendedKeys = Set(biliRecommended.map(\.identityKey))
         let biliPopularResult = await bilibiliPopular
         let biliPopular = (biliPopularResult?.videos.map(\.song) ?? [])
-            .filter { !biliRecommendedKeys.contains($0.identityKey) }
+            .filter { BilibiliAPI.isMusicLength($0)
+                && !biliRecommendedKeys.contains($0.identityKey) }
         byPlatform["bilibili"] = [
             shelf("哔哩推荐", .bilibili, .songs(biliRecommended)),
             shelf("热门推荐", .bilibili, .songs(biliPopular)),

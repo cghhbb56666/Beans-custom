@@ -63,11 +63,21 @@ final class PluginPlatformRegistry: ObservableObject {
 
     /// 启动时调用：把此前导入的 .codaplugin（Documents/PlatformPlugins）
     /// 自动安装进插件目录并启动运行时；已安装的直接启动。
+    private var loadTask: Task<Void, Never>?
+
     func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
         PluginInterface.shared.install()
-        Task { await reload() }
+        loadTask = Task { await reload() }
+    }
+
+    /// 等插件运行时真正就绪（首页栏目/卡片拉数据前调用）。
+    /// 此前首页在插件还没加载完时就拉栏目，Apple Music/咪咕等
+    /// 插件平台的栏目整栏落空且不再重试（2026-12-21 用户反馈）。
+    func ensureReady() async {
+        loadIfNeeded()
+        await loadTask?.value
     }
 
     func reload() async {
@@ -485,6 +495,30 @@ final class PluginPlatformRegistry: ObservableObject {
         return items.compactMap { Self.pluginSong($0, platformID: platformID) }
     }
 
+    /// 任意插件平台的漫游歌曲：装了哪个平台，首页大卡点开就播哪个。
+    /// 优先 recommendations@1，没有就用它首页栏目里的歌曲，
+    /// 再没有就用栏目歌单里的歌；咪咕另有原生目录搜索兜底。
+    func roamingSongs(platformID: String) async -> [Song] {
+        await ensureReady()
+        let recommended = await recommendedSongs(platformID: platformID)
+        if !recommended.isEmpty { return recommended }
+        let shelves = await homeShelves(onlyPlatformID: platformID)
+        for shelf in shelves where !shelf.songs.isEmpty {
+            return shelf.songs
+        }
+        for shelf in shelves {
+            for playlist in shelf.playlists {
+                let songs = await pluginPlaylistSongs(playlist)
+                if !songs.isEmpty { return songs }
+            }
+        }
+        if platformID == "migu" {
+            return (try? await AdditionalCatalogSearchAPI.searchMigu(
+                keyword: "热门", limit: 30)) ?? []
+        }
+        return []
+    }
+
     // MARK: - 插件首页栏目（coda.home@1，同 Coda 首页货架）
 
     struct PluginHomePlaylist: Identifiable {
@@ -510,58 +544,78 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 调 getHomeFeed。Beans 原生已供栏目的平台（网易/QQ/酷狗/汽水/
     /// 波点/B站）跳过免重复；酷我原生只有搜索，栏目靠插件供；
     /// Apple Music/咪咕等新装平台自动出栏目。Spotify 不加。
-    func homeShelves() async -> [PluginHomeShelf] {
+    func homeShelves(onlyPlatformID: String? = nil) async -> [PluginHomeShelf] {
+        await ensureReady()
         let nativeCovered: Set<String> = ["netease", "qq", "kugou", "qishui", "bodian", "bilibili"]
         var shelves: [PluginHomeShelf] = []
         for platform in platforms
         where platform.enabled && platform.pluginID != nil
-            && !nativeCovered.contains(platform.id) && platform.id != "spotify" {
-            guard let registration = registration(for: platform),
-                  registration.has("coda.home@1", "getHomeFeed"),
-                  let runtime = runtime(for: platform),
-                  let feed = try? await runtime.invoke(
-                    source: platform.id, capability: "coda.home@1",
-                    member: "getHomeFeed", []),
-                  let feedObject = feed.object
-            else { continue }
-            let blocks = registration.value("coda.home@1", "blocks")?.array ?? []
-            // 声明顺序优先；没声明 blocks 的按 feed 键名兜底出栏。
-            var ordered: [(slot: String, title: String, layout: String)] =
-                blocks.compactMap { block in
-                    guard let slot = block["slot"]?.string,
-                          let title = block["title"]?.string else { return nil }
-                    return (slot, title, block["layout"]?.string ?? "playlists")
-                }
-            if ordered.isEmpty {
-                ordered = feedObject.keys.sorted().map { ($0, $0, "songs") }
-            }
-            for block in ordered where block.slot != "radios" {
-                guard let items = feedObject[block.slot]?.array, !items.isEmpty
-                else { continue }
-                var shelf = PluginHomeShelf(platformID: platform.id,
-                                            platformName: platform.shortName,
-                                            title: block.title)
-                if block.layout == "songs" {
-                    shelf.songs = items.compactMap {
-                        Self.pluginSong($0, platformID: platform.id)
+            && !nativeCovered.contains(platform.id) && platform.id != "spotify"
+            && (onlyPlatformID == nil || onlyPlatformID == platform.id) {
+            var platformShelves: [PluginHomeShelf] = []
+            if let registration = registration(for: platform),
+               registration.has("coda.home@1", "getHomeFeed"),
+               let runtime = runtime(for: platform),
+               let feed = try? await runtime.invoke(
+                source: platform.id, capability: "coda.home@1",
+                member: "getHomeFeed", []),
+               let feedObject = feed.object {
+                let blocks = registration.value("coda.home@1", "blocks")?.array ?? []
+                // 声明顺序优先；没声明 blocks 的按 feed 键名兜底出栏。
+                var ordered: [(slot: String, title: String, layout: String)] =
+                    blocks.compactMap { block in
+                        guard let slot = block["slot"]?.string,
+                              let title = block["title"]?.string else { return nil }
+                        return (slot, title, block["layout"]?.string ?? "playlists")
                     }
-                } else {
-                    shelf.playlists = items.compactMap { item in
-                        let title = item["title"]?.string ?? item["name"]?.string ?? ""
-                        guard !title.isEmpty else { return nil }
-                        return PluginHomePlaylist(
-                            platformID: platform.id, title: title,
-                            coverURL: (item["coverUrl"]?.string
-                                       ?? item["coverURL"]?.string)
-                                .flatMap(URL.init(string:)),
-                            trackCount: item["trackCount"]?.int ?? 0,
-                            item: item)
+                if ordered.isEmpty {
+                    ordered = feedObject.keys.sorted().map { ($0, $0, "songs") }
+                }
+                for block in ordered where block.slot != "radios" {
+                    guard let items = feedObject[block.slot]?.array, !items.isEmpty
+                    else { continue }
+                    var shelf = PluginHomeShelf(platformID: platform.id,
+                                                platformName: platform.shortName,
+                                                title: block.title)
+                    if block.layout == "songs" {
+                        shelf.songs = items.compactMap {
+                            Self.pluginSong($0, platformID: platform.id)
+                        }
+                    } else {
+                        shelf.playlists = items.compactMap { item in
+                            let title = item["title"]?.string ?? item["name"]?.string ?? ""
+                            guard !title.isEmpty else { return nil }
+                            return PluginHomePlaylist(
+                                platformID: platform.id, title: title,
+                                coverURL: (item["coverUrl"]?.string
+                                           ?? item["coverURL"]?.string)
+                                    .flatMap(URL.init(string:)),
+                                trackCount: item["trackCount"]?.int ?? 0,
+                                item: item)
+                        }
+                    }
+                    if !shelf.songs.isEmpty || !shelf.playlists.isEmpty {
+                        platformShelves.append(shelf)
                     }
                 }
-                if !shelf.songs.isEmpty || !shelf.playlists.isEmpty {
-                    shelves.append(shelf)
+            }
+            // 插件没供首页栏目（或拉不到）时，用它的推荐歌曲补一栏，
+            // 不让装了的平台在首页下面整块缺席（Apple Music/咪咕，
+            // 2026-12-21 用户反馈「首页下面没补齐」）。
+            if platformShelves.isEmpty {
+                var songs = await recommendedSongs(platformID: platform.id)
+                if songs.isEmpty, platform.id == "migu" {
+                    songs = (try? await AdditionalCatalogSearchAPI.searchMigu(
+                        keyword: "热门", limit: 30)) ?? []
+                }
+                if !songs.isEmpty {
+                    platformShelves.append(PluginHomeShelf(
+                        platformID: platform.id,
+                        platformName: platform.shortName,
+                        title: "为你推荐", songs: songs))
                 }
             }
+            shelves += platformShelves
         }
         return shelves
     }
