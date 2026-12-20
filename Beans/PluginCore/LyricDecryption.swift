@@ -37,41 +37,4 @@ enum LRCXTiming {
         return (abs((a + b) / (2 * startFactor)), abs((a - b) / (2 * durationFactor)))
     }
 
-    static func lyricResponse(_ content: String) -> LyricResponse {
-        let factors = factors(in: content)
-        var lrc: [String] = [], translation: [String] = [], yrc: [String] = []
-        var seenTimes = Set<Int>()
-        var wordTiming = true
-        for raw in content.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            guard let head = line.firstMatch(of: #/^\[(\d+):(\d+(?:\.\d+)?)\]/#),
-                  let minutes = Int(head.output.1), let seconds = Double(head.output.2) else { continue }
-            let start = minutes * 60_000 + Int((seconds * 1000).rounded())
-            let body = String(line[head.range.upperBound...])
-            let words = body.matches(of: #/<(-?\d+),(-?\d+)>([^<]*)/#)
-            let plain = words.isEmpty ? body : words.map { String($0.output.3) }.joined()
-            let stamp = String(line[head.range])
-            // A repeated timestamp carries that line's translation.
-            if !seenTimes.insert(start).inserted {
-                if !plain.trimmingCharacters(in: .whitespaces).isEmpty { translation.append(stamp + plain) }
-                continue
-            }
-            lrc.append(stamp + plain)
-            guard wordTiming, !words.isEmpty else { if words.isEmpty && !plain.isEmpty { wordTiming = false }; continue }
-            var timed: [String] = []
-            var end = start
-            for word in words {
-                guard let a = Int(word.output.1), let b = Int(word.output.2),
-                      let timing = decode(a, b, factors: factors) else { wordTiming = false; break }
-                timed.append("(\(start + timing.start),\(timing.duration),0)\(word.output.3)")
-                end = max(end, start + timing.start + timing.duration)
-            }
-            if wordTiming, !timed.isEmpty { yrc.append("[\(start),\(end - start)]\(timed.joined())") }
-        }
-        let text = lrc.joined(separator: "\n")
-        let empty = LyricsParser.parseLRC(text).allSatisfy { $0.text.trimmingCharacters(in: .whitespaces).isEmpty }
-        return LyricResponse(lrc: .init(lyric: text), tlyric: translation.isEmpty ? nil : .init(lyric: translation.joined(separator: "\n")),
-                             romalrc: nil, yrc: wordTiming && !yrc.isEmpty ? .init(lyric: yrc.joined(separator: "\n")) : nil,
-                             ytlrc: nil, yromalrc: nil, lyricUser: nil, transUser: nil, nolyric: empty, uncollected: nil)
-    }
 }
