@@ -2810,25 +2810,6 @@ struct SettingsView: View {
                     }
                     .tint(Color.beansAmber)
 
-                    Divider().overlay(Color.beansComment.opacity(0.15))
-                    Button {
-                        showSourceManager = true
-                        BeansHaptics.tap()
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "shippingbox.fill")
-                            Text("管理 / 导入音源")
-                            Spacer()
-                            Text("\(customSourceCount) 个")
-                                .foregroundStyle(Color.beansComment)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .font(BeansFont.appFont(13, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 4)
                 .padding(.bottom, 14)

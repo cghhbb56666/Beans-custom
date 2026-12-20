@@ -1071,17 +1071,12 @@ struct DiscoverView: View {
     /// 2026-12-20 改仿 Coda 大竖卡：各平台漫游/猜你喜欢与每日推荐混排一排，
     /// 下方一条跨平台聚合漫游横条，再下面汽水听歌模式；点哪张卡才拉哪个
     /// 平台，音质走原取流不降。
-    private var dailySection: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            VStack(alignment: .leading, spacing: 14) {
-                if !isNativeClean {
-                    SectionHeader(title: "专属精选推荐")
-                }
-                // 仿 Coda 大竖卡（2026-12-20 用户截图要求）：各平台漫游和每日
-                // 按平台交错混在同一排横滑，下一张露边；聚合漫游移到下方横条。
-                // 用 HStack 不用 LazyHStack，免得横向宽度量错滑不动。
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
+    /// 各平台大卡分组，顺序由 homeProviders（平台显示顺序）决定。
+    @ViewBuilder
+    private func platformRecommendationCards(_ provider: SearchProvider) -> some View {
+        switch provider {
+        case .netease:
+            Group {
                         neteaseRecommendationCard(
                             title: "网易云漫游",
                             subtitle: "私人漫游 · 点开直接播放",
@@ -1119,6 +1114,9 @@ struct DiscoverView: View {
                             large: true,
                             platform: "网易云"
                         ) { startHeartbeatMode() }
+            }
+        case .qq:
+            Group {
                         neteaseRecommendationCard(
                             title: "QQ猜你喜欢",
                             subtitle: "点开直接播放",
@@ -1145,6 +1143,9 @@ struct DiscoverView: View {
                                 (try? await QQMusicAPI.shared.recommendSongs(limit: 30)) ?? []
                             }
                         }
+            }
+        case .kugou:
+            Group {
                         neteaseRecommendationCard(
                             title: "酷狗漫游",
                             subtitle: "私人漫游 · 点开直接播放",
@@ -1171,6 +1172,9 @@ struct DiscoverView: View {
                                 await loadKugouDailySongs(limit: 30)
                             }
                         }
+            }
+        case .qishui:
+            Group {
                         neteaseRecommendationCard(
                             title: "汽水推荐",
                             subtitle: "默认推荐 · 点开直接播放",
@@ -1193,6 +1197,9 @@ struct DiscoverView: View {
                             large: true,
                             platform: "汽水"
                         ) { startQishuiDaily() }
+            }
+        case .bodian:
+            Group {
                         neteaseRecommendationCard(
                             title: "波点漫游",
                             subtitle: "私人漫游 · 点开直接播放",
@@ -1218,6 +1225,28 @@ struct DiscoverView: View {
                             openPlatformDaily(key: "daily-bodian", title: "波点每日推荐", provider: .bodian) {
                                 (try? await BodianMusicAPI.shared.dailySongs(limit: 30)) ?? []
                             }
+                        }
+            }
+        case .bilibili:
+            EmptyView()
+        }
+    }
+
+    private var dailySection: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            VStack(alignment: .leading, spacing: 14) {
+                if !isNativeClean {
+                    SectionHeader(title: "专属精选推荐")
+                }
+                // 仿 Coda 大竖卡（2026-12-20 用户截图要求）：各平台漫游和每日
+                // 按平台交错混在同一排横滑，下一张露边；聚合漫游移到下方横条。
+                // 用 HStack 不用 LazyHStack，免得横向宽度量错滑不动。
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        // 卡片顺序与「我的→平台显示」拖动顺序同步
+                        // （2026-12-20 用户要求）；隐藏的平台卡片不显示。
+                        ForEach(homeProviders) { provider in
+                            platformRecommendationCards(provider)
                         }
                         neteaseRecommendationCard(
                             title: "酷我漫游",

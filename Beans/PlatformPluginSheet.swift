@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 
 /// 平台插件页（2026-12-20 用户截图要求，仿 Coda「插件」页）：
 /// 已安装列表 + 安装插件（从文件安装 / 从网址安装 / 插件源）。
-/// 注意：这是平台插件，不是音源插件；音源插件在页面底部单独入口。
+/// 注意：这是平台插件，不是音源插件；多余的音源插件入口已删
+/// （2026-12-20 用户要求），已导入音源数据不动、播放链路不受影响。
 /// Beans 内置平台直接启用；导入的 .codaplugin 先存本地，
 /// 插件运行时（先酷我、再 Apple Music，不加 Spotify）为下一大批，
 /// 导入的插件在运行时接通前标注「已导入」，不假装已启用。
@@ -15,7 +16,6 @@ struct PlatformPluginSheet: View {
     @State private var showURLInstall = false
     @State private var installURLText = ""
     @State private var showSource = false
-    @State private var showSourceManager = false
     @State private var statusText: String?
 
     /// Beans 已原生接入并启用的平台；酷我目前只有搜索/热门，
@@ -79,12 +79,6 @@ struct PlatformPluginSheet: View {
                         }
                     }
 
-                    sectionTitle("音源插件")
-                    card {
-                        installRow(icon: "waveform", title: "音源插件导入 / 管理", chevron: true) {
-                            showSourceManager = true
-                        }
-                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
@@ -123,9 +117,6 @@ struct PlatformPluginSheet: View {
                 statusText = "已导入平台插件：\(name)"
                 reloadImported()
             }
-        }
-        .sheet(isPresented: $showSourceManager) {
-            ThirdPartySourceManagerSheet()
         }
     }
 
