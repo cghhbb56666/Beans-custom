@@ -1200,6 +1200,44 @@ final class PlayerManager: NSObject, ObservableObject {
         enableUnblock: Bool,
         strict: Bool = false
     ) async -> (String?, UnblockService.Resolved?) {
+        // Apple Music 等插件平台的歌 id 是负数占位（DRM 不能直放）：
+        // 先在网易云按歌名+歌手+时长匹配同一首，再走官方最高音质播。
+        // 此前只靠第三方音源兜底，没启用音源时必然播放失败
+        // （2026-12-20 用户反馈 applemusic 播放不了）。
+        if song.id < 0 {
+            if let matched = await matchNetEaseSong(
+                name: song.name,
+                artists: song.artists,
+                durationMS: Int(song.duration * 1000),
+                strict: strict
+            ) {
+                BeansLogger.shared.log(
+                    "插件平台歌曲匹配网易云：\(song.name) -> \(matched.name)（\(matched.id)）",
+                    level: .info)
+                return await neteaseResolve(
+                    song: matched,
+                    quality: quality,
+                    thirdPartyQuality: thirdPartyQuality,
+                    enableUnblock: enableUnblock,
+                    strict: strict
+                )
+            }
+            BeansLogger.shared.log(
+                "插件平台歌曲在网易云没匹配到：\(song.name) / \(song.artists)",
+                level: .warn)
+            if enableUnblock {
+                let resolved = await UnblockService.resolve(
+                    name: song.name,
+                    artists: song.artists,
+                    neteaseID: 0,
+                    songSource: .netease,
+                    quality: thirdPartyQuality,
+                    strict: strict
+                )
+                return (nil, resolved)
+            }
+            return (nil, nil)
+        }
         var urlString: String?
         var resolved: UnblockService.Resolved?
         // build34：jymaster 解析线与官方逐档并行探测，母带优先不降音质。
@@ -2175,7 +2213,8 @@ final class PlayerManager: NSObject, ObservableObject {
             return await UnblockService.resolve(
                 name: song.name,
                 artists: song.artists,
-                neteaseID: song.id,
+                // 插件平台占位负 id 不能传给音源，按歌名匹配。
+                neteaseID: max(song.id, 0),
                 songSource: .netease,
                 quality: quality,
                 strict: strict,

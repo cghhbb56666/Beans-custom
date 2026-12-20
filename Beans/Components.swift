@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ImageIO
 import CryptoKit
 import ObjectiveC
 
@@ -1183,8 +1184,8 @@ struct CoverImage: View {
         // Keep already decoded covers visible while a recycled row rebinds its
         // loader. This avoids a skeleton/white frame when a cached detail page
         // is reopened or scrolled back into view.
-        let cachedImage = imageLoader.image(for: resolvedURL)
-            ?? BeansCoverImageStore.memoryImage(for: resolvedURL)
+        let cachedImage = imageLoader.image(for: resolvedURL, maxPixelSize: coverMaxPixelSize)
+            ?? BeansCoverImageStore.memoryImage(for: resolvedURL, maxPixelSize: coverMaxPixelSize)
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             .fill(Color.beansGlassFill)
             .frame(width: size * max(aspectRatio, 0.1), height: size)
@@ -1221,20 +1222,29 @@ struct CoverImage: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .onAppear {
-                if !usesCustomMediaRenderer { imageLoader.load(url: resolvedURL) }
+                if !usesCustomMediaRenderer { imageLoader.load(url: resolvedURL, maxPixelSize: coverMaxPixelSize) }
             }
             .onChange(of: url) { nextURL in
                 let resolvedURL = customCovers.url(for: song) ?? customCovers.resolvedURL(for: nextURL)
                 if !customCovers.isStoredCover(resolvedURL) {
-                    imageLoader.load(url: resolvedURL)
+                    imageLoader.load(url: resolvedURL, maxPixelSize: coverMaxPixelSize)
                 }
             }
             .onChange(of: song?.identityKey) { _ in
                 let resolvedURL = customCovers.url(for: song) ?? customCovers.resolvedURL(for: url)
                 if !customCovers.isStoredCover(resolvedURL) {
-                    imageLoader.load(url: resolvedURL)
+                    imageLoader.load(url: resolvedURL, maxPixelSize: coverMaxPixelSize)
                 }
             }
+    }
+
+    /// 按显示尺寸缩小解码：首页大卡/货架封面原图动辄上千像素，
+    /// 整张解码再缩到卡片大小，滑动时掉帧（2026-12-20 用户反馈
+    /// 卡片滑动好卡）。3 倍屏尺寸足够清晰，分档取整减少缓存份数。
+    private var coverMaxPixelSize: Int {
+        let points = size * max(aspectRatio, 1) * 3
+        let bucket = Int((points / 64).rounded(.up)) * 64
+        return min(max(bucket, 96), 1280)
     }
 
     private var placeholderIcon: some View {
@@ -1313,21 +1323,46 @@ final class BeansCoverImageStore {
     /// Return only the decoded in-memory image. This is intentionally cheap
     /// enough to use during SwiftUI body evaluation; disk rehydration remains
     /// asynchronous in `loadCachedImage`.
-    static func memoryImage(for url: URL?) -> UIImage? {
+    static func memoryImage(for url: URL?, maxPixelSize: Int = 0) -> UIImage? {
         guard let url, !url.isFileURL else { return nil }
-        return memoryCache.object(forKey: url as NSURL)
+        return memoryCache.object(forKey: cacheKey(url, maxPixelSize: maxPixelSize))
+    }
+
+    /// 同一封面按解码尺寸分开缓存，小图不污染播放页大图、反之亦然。
+    static func cacheKey(_ url: URL, maxPixelSize: Int) -> NSURL {
+        guard maxPixelSize > 0 else { return url as NSURL }
+        return NSURL(string: "\(url.absoluteString)#px\(maxPixelSize)") ?? (url as NSURL)
+    }
+
+    /// 用 ImageIO 直接解出缩小图，不先整张解码原图。
+    static func decodedImage(data: Data, maxPixelSize: Int) -> UIImage? {
+        guard maxPixelSize > 0,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return UIImage(data: data)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cgImage)
     }
 
     /// Rehydrate persisted covers away from SwiftUI's rendering path. The
     /// completion always returns on the main queue so callers can update view state.
-    static func loadCachedImage(for url: URL, completion: @escaping (UIImage?) -> Void) {
+    static func loadCachedImage(for url: URL, maxPixelSize: Int = 0, completion: @escaping (UIImage?) -> Void) {
         if url.isFileURL {
             DispatchQueue.main.async {
                 completion(CustomCoverMedia.previewImage(at: url))
             }
             return
         }
-        if let image = memoryCache.object(forKey: url as NSURL) {
+        let key = cacheKey(url, maxPixelSize: maxPixelSize)
+        if let image = memoryCache.object(forKey: key) {
             DispatchQueue.main.async { completion(image) }
             return
         }
@@ -1336,16 +1371,16 @@ final class BeansCoverImageStore {
         diskQueue.async {
             let image: UIImage?
             if let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
-               let cachedImage = UIImage(data: data) {
-                memoryCache.setObject(cachedImage, forKey: url as NSURL)
+               let cachedImage = decodedImage(data: data, maxPixelSize: maxPixelSize) {
+                memoryCache.setObject(cachedImage, forKey: key)
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
                 image = cachedImage
             } else {
                 var request = URLRequest(url: url)
                 request.cachePolicy = .returnCacheDataElseLoad
                 if let response = session.configuration.urlCache?.cachedResponse(for: request),
-                   let cachedImage = UIImage(data: response.data) {
-                    memoryCache.setObject(cachedImage, forKey: url as NSURL)
+                   let cachedImage = decodedImage(data: response.data, maxPixelSize: maxPixelSize) {
+                    memoryCache.setObject(cachedImage, forKey: key)
                     persist(data: response.data, for: url)
                     image = cachedImage
                 } else {
@@ -1461,16 +1496,17 @@ private final class BeansCoverImageLoader: ObservableObject {
     @Published private(set) var didFail = false
     private var task: Task<Void, Never>?
     private var loadedURL: URL?
+    private var loadedMaxPixelSize = 0
     private var cacheLookupURL: URL?
 
     /// SwiftUI may keep this StateObject alive while a row changes songs. Never
     /// render the previous request's bitmap during that handoff.
-    func image(for url: URL?) -> UIImage? {
-        loadedURL == url ? image : nil
+    func image(for url: URL?, maxPixelSize: Int = 0) -> UIImage? {
+        loadedURL == url && loadedMaxPixelSize == maxPixelSize ? image : nil
     }
 
-    func load(url: URL?) {
-        if loadedURL == url {
+    func load(url: URL?, maxPixelSize: Int = 0) {
+        if loadedURL == url && loadedMaxPixelSize == maxPixelSize {
             // `onAppear` can fire repeatedly for a recycled LazyVStack row.
             // Never clear a valid bitmap or start a second request for the
             // same URL in that case.
@@ -1481,6 +1517,7 @@ private final class BeansCoverImageLoader: ObservableObject {
             task?.cancel()
             cacheLookupURL = nil
             loadedURL = url
+            loadedMaxPixelSize = maxPixelSize
             image = nil
             didFail = false
         }
@@ -1490,13 +1527,13 @@ private final class BeansCoverImageLoader: ObservableObject {
             return
         }
 
-        if let cachedImage = BeansCoverImageStore.memoryImage(for: url) {
+        if let cachedImage = BeansCoverImageStore.memoryImage(for: url, maxPixelSize: maxPixelSize) {
             image = cachedImage
             return
         }
 
         cacheLookupURL = url
-        BeansCoverImageStore.loadCachedImage(for: url) { [weak self] cachedImage in
+        BeansCoverImageStore.loadCachedImage(for: url, maxPixelSize: maxPixelSize) { [weak self] cachedImage in
             guard let self, self.loadedURL == url else { return }
             self.cacheLookupURL = nil
             if let cachedImage {
@@ -1515,7 +1552,7 @@ private final class BeansCoverImageLoader: ObservableObject {
                     guard !Task.isCancelled, let self, self.loadedURL == url else { return }
                     guard let http = response as? HTTPURLResponse,
                           200..<300 ~= http.statusCode,
-                          let image = UIImage(data: data) else {
+                          let image = BeansCoverImageStore.decodedImage(data: data, maxPixelSize: maxPixelSize) else {
                         self.didFail = true
                         return
                     }
@@ -1524,7 +1561,7 @@ private final class BeansCoverImageLoader: ObservableObject {
                         for: request
                     )
                     BeansCoverImageStore.persist(data: data, for: url)
-                    BeansCoverImageStore.memoryCache.setObject(image, forKey: url as NSURL)
+                    BeansCoverImageStore.memoryCache.setObject(image, forKey: BeansCoverImageStore.cacheKey(url, maxPixelSize: maxPixelSize))
                     self.image = image
                     self.task = nil
                 } catch {

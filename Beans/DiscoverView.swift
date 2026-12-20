@@ -1431,7 +1431,7 @@ struct DiscoverView: View {
                         SectionHeader(title: shelf.title)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .top, spacing: 18) {
+                        LazyHStack(alignment: .top, spacing: 18) {
                             ForEach(Array(stride(from: 0,
                                                  to: min(shelf.songs.count, 30),
                                                  by: 3)), id: \.self) { columnStart in
@@ -1479,7 +1479,7 @@ struct DiscoverView: View {
                         SectionHeader(title: "电台")
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
+                        LazyHStack(spacing: 12) {
                             ForEach(qqRadioStations.prefix(20)) { station in
                                 Button {
                                     BeansHaptics.tap()
@@ -1845,7 +1845,6 @@ struct DiscoverView: View {
                             Circle()
                                 .fill(.white.opacity(0.16))
                                 .frame(width: large ? 150 : 92, height: large ? 150 : 92)
-                                .blur(radius: 3)
                                 .offset(x: large ? 40 : 24, y: large ? -44 : -26)
                         }
                         .overlay(alignment: .center) {
@@ -1897,7 +1896,7 @@ struct DiscoverView: View {
             }
             .frame(width: cardWidth, height: cardHeight)
             .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
-            .shadow(color: Color.black.opacity(isNativeClean ? 0.06 : 0.12), radius: 16, x: 0, y: 8)
+            .shadow(color: Color.black.opacity(large ? 0.08 : (isNativeClean ? 0.06 : 0.12)), radius: large ? 6 : 16, x: 0, y: large ? 3 : 8)
             .contentShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
         }
         .buttonStyle(GlassPressButtonStyle(scale: 0.95))
