@@ -204,9 +204,14 @@ actor BilibiliAPI {
         return Array(results.prefix(limit))
     }
     func recommendedPlaylists(limit: Int = 18, category: String = "music") async throws -> [Playlist] {
-        let data = category == "popular"
-            ? try await get("/x/web-interface/popular", ["pn":"1","ps":String(min(limit,50))], identity:true, ttl:1800)
-            : try await get("/x/web-interface/ranking/v2", ["rid":"3","type":"all"], signed:true, identity:true, ttl:1800)
+        // 音乐榜 ranking/v2 容易被风控（-352）拉不到，拉不到就用热门兜底，
+        // 不让哔哩推荐整栏空着（2026-12-21 用户反馈没有推荐内容）。
+        if category != "popular",
+           let data = try? await get("/x/web-interface/ranking/v2", ["rid":"3","type":"all"], signed:true, identity:true, ttl:1800) {
+            let rows = Array((data["list"] as? [[String: Any]] ?? []).prefix(limit))
+            if !rows.isEmpty { return rows.map { playlist($0) } }
+        }
+        let data = try await get("/x/web-interface/popular", ["pn":"1","ps":String(min(limit,50))], identity:true, ttl:1800)
         return Array((data["list"] as? [[String: Any]] ?? []).prefix(limit)).map { playlist($0) }
     }
     func popularVideos(page: Int, force: Bool = false) async throws -> (videos: [BilibiliFeedVideo], hasMore: Bool) {
@@ -224,8 +229,18 @@ actor BilibiliAPI {
         return (videos, !noMore && !rows.isEmpty)
     }
     func recommendedSongs(limit: Int = 30) async throws -> [Song] {
-        let data = try await get("/x/web-interface/ranking/v2", ["rid":"3","type":"all"], signed:true, identity:true, ttl:1800)
-        return Array((data["list"] as? [[String:Any]] ?? []).prefix(limit)).compactMap { song($0) }
+        // 音乐榜优先；被风控/拉不到时用热门视频兜底，不空着。
+        if let data = try? await get("/x/web-interface/ranking/v2", ["rid":"3","type":"all"], signed:true, identity:true, ttl:1800) {
+            let songs = Array((data["list"] as? [[String:Any]] ?? []).prefix(limit)).compactMap { song($0) }
+            if !songs.isEmpty { return songs }
+        }
+        var songs: [Song] = []
+        for page in 1...2 where songs.count < limit {
+            let result = try await popularVideos(page: page)
+            songs += result.videos.map(\.song)
+            if !result.hasMore { break }
+        }
+        return Array(songs.prefix(limit))
     }
     func collection(_ input: String, force: Bool = false) async throws -> BilibiliCollection {
         if let vid = Self.videoID(input) {

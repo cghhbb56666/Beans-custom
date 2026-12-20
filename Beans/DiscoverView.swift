@@ -1647,6 +1647,9 @@ struct DiscoverView: View {
         async let bodianHome = BodianMusicAPI.shared.homeModules()
         async let qishuiRadios = try? QishuiMusicAPI.shared.radioStations()
         async let qishuiPlaylists = try? QishuiMusicAPI.shared.recommendedPlaylists(limit: 20)
+        async let bilibiliRecommended = try? BilibiliAPI.shared.recommendedSongs(limit: 30)
+        async let bilibiliPopular = try? BilibiliAPI.shared.popularVideos(page: 1)
+        async let bilibiliPlaylists = try? BilibiliAPI.shared.recommendedPlaylists(limit: 20)
         async let pluginShelves = pluginRegistry.homeShelves()
 
         let netease = await neteaseHome
@@ -1690,6 +1693,19 @@ struct DiscoverView: View {
         ]
         byPlatform["qishui"] = [
             shelf("推荐歌单", .qishui, .playlists(await qishuiPlaylists ?? [])),
+        ]
+        // 哔哩哔哩原生栏目（此前漏加，插件侧又跳过原生平台，整栏落空，
+        // 2026-12-21 用户反馈没有推荐内容）。热门与哔哩推荐去重，
+        // 推荐走热门兜底时热门栏自动不显示，不重复两栏一样。
+        let biliRecommended = await bilibiliRecommended ?? []
+        let biliRecommendedKeys = Set(biliRecommended.map(\.identityKey))
+        let biliPopularResult = await bilibiliPopular
+        let biliPopular = (biliPopularResult?.videos.map(\.song) ?? [])
+            .filter { !biliRecommendedKeys.contains($0.identityKey) }
+        byPlatform["bilibili"] = [
+            shelf("哔哩推荐", .bilibili, .songs(biliRecommended)),
+            shelf("热门推荐", .bilibili, .songs(biliPopular)),
+            shelf("推荐歌单", .bilibili, .playlists(await bilibiliPlaylists ?? [])),
         ]
         for pluginShelf in await pluginShelves {
             let kind: HomeDiscoveryShelf.Kind = pluginShelf.songs.isEmpty
