@@ -2549,7 +2549,7 @@ struct SettingsView: View {
     }
 
     private var showAccountSettings: Bool {
-        settingsMatches("账号 登录 网易云 QQ 酷狗")
+        settingsMatches("账号 登录 网易云 QQ 酷狗 插件 音源 导入")
     }
 
     private var settingsSearchField: some View {
@@ -2606,6 +2606,8 @@ struct SettingsView: View {
         if showAccountSettings || showAppearanceSettings || showPlatformSettings {
             SettingsCatalogGroup {
                 if showAccountSettings { accountSection }
+                if showAccountSettings { catalogDivider }
+                if showAccountSettings { pluginSection }
                 if showAccountSettings && (showAppearanceSettings || showPlatformSettings) { catalogDivider }
                 if showAppearanceSettings { appearanceSection }
                 if showAppearanceSettings && showPlatformSettings { catalogDivider }
@@ -2855,6 +2857,40 @@ struct SettingsView: View {
                     Text(beansLocalized("账号登录", "Account sign-in"))
                         .font(BeansFont.appFont(15, .semibold))
                         .foregroundStyle(Color.beansLabel)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.beansComment.opacity(0.65))
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GlassPressButtonStyle(scale: 0.98))
+    }
+
+    /// 插件入口（2026-12-20 用户反馈「插件入口没看到」）：此前导入藏在
+    /// 「音源与音质」展开里太深，现与账号登录并排放在「我的」页显眼处。
+    /// 打开的是音源插件导入/管理（文件/URL/粘贴，LX JS/JSON）；Coda 平台
+    /// 插件运行时为下一大批（酷我先行、再 Apple Music，不加 Spotify）。
+    private var pluginSection: some View {
+        Button {
+            BeansHaptics.tap()
+            showSourceManager = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "puzzlepiece.extension.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Color.beansAmber)
+                    .frame(width: 30)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(beansLocalized("插件", "Plugins"))
+                        .font(BeansFont.appFont(15, .semibold))
+                        .foregroundStyle(Color.beansLabel)
+                    Text("导入 / 管理音源插件 · 已导入 \(customSourceCount) 个")
+                        .font(BeansFont.appFont(11))
+                        .foregroundStyle(Color.beansComment)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")

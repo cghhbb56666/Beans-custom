@@ -30,7 +30,7 @@ struct ThirdPartySourceManagerSheet: View {
                 .beansAdaptiveContentWidth()
             }
             .background(GlassBackdrop())
-            .navigationTitle(beansLocalized("自定义音源", "Custom Sources"))
+            .navigationTitle(beansLocalized("插件", "Plugins"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -114,7 +114,7 @@ struct ThirdPartySourceManagerSheet: View {
     private var importCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(beansLocalized("导入音源", "Import Sources"))
+                Text(beansLocalized("导入插件 / 音源", "Import Plugins / Sources"))
                     .font(BeansFont.appFont(15, .semibold))
                     .foregroundStyle(Color.beansLabel)
                 Spacer()

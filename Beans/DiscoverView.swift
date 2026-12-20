@@ -38,6 +38,11 @@ struct DiscoverView: View {
     @State private var navigationPath: [DiscoverRoute] = []
     @State private var legacyRoute: DiscoverRoute?
     @State private var recommendationActionLoading: String?
+    /// 聚合漫游自己的加载态：不被其它卡片的 loading 挡住点不动（2026-12-20 用户反馈）。
+    @State private var aggregateRoamingLoading = false
+    /// 首页大卡各平台封面（预载各平台推荐歌的封面，不再纯色，2026-12-20 用户反馈）。
+    @State private var platformCardCovers: [String: [URL]] = [:]
+    @State private var platformCardCoversLoaded = false
     @State private var qishuiScenes: [QishuiScene] = []
     @State private var showQishuiLogin = false
     @ObservedObject private var qishuiAPI = QishuiMusicAPI.shared
@@ -1061,7 +1066,7 @@ struct DiscoverView: View {
                             title: "网易云漫游",
                             subtitle: "私人漫游 · 点开直接播放",
                             icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
+                            coverURL: platformCover("网易云", 0),
                             gradient: [Color(red: 0.16, green: 0.22, blue: 0.42), Color(red: 0.41, green: 0.28, blue: 0.65)],
                             loadingKey: "fm",
                             emphasized: true,
@@ -1072,7 +1077,7 @@ struct DiscoverView: View {
                             title: "网易云每日",
                             subtitle: "每天 6:00 更新",
                             icon: "calendar",
-                            coverURL: nil,
+                            coverURL: platformCover("网易云", 1),
                             gradient: [Color(red: 0.95, green: 0.36, blue: 0.28), Color(red: 0.96, green: 0.68, blue: 0.30)],
                             loadingKey: "daily-netease",
                             emphasized: true,
@@ -1087,7 +1092,7 @@ struct DiscoverView: View {
                             title: "网易云心动",
                             subtitle: "红心歌曲和相似推荐",
                             icon: "heart.circle.fill",
-                            coverURL: nil,
+                            coverURL: platformCover("网易云", 2),
                             gradient: [Color(red: 0.84, green: 0.16, blue: 0.38), Color(red: 0.98, green: 0.43, blue: 0.35)],
                             loadingKey: "heartbeat",
                             emphasized: true,
@@ -1098,7 +1103,7 @@ struct DiscoverView: View {
                             title: "QQ猜你喜欢",
                             subtitle: "点开直接播放",
                             icon: "heart.circle.fill",
-                            coverURL: nil,
+                            coverURL: platformCover("QQ音乐", 0),
                             gradient: [Color(red: 0.10, green: 0.72, blue: 0.38), Color(red: 0.16, green: 0.86, blue: 0.55)],
                             loadingKey: "qqGuess",
                             emphasized: true,
@@ -1109,7 +1114,7 @@ struct DiscoverView: View {
                             title: "QQ每日",
                             subtitle: "每天 6:00 更新",
                             icon: "calendar",
-                            coverURL: nil,
+                            coverURL: platformCover("QQ音乐", 1),
                             gradient: [Color(red: 0.15, green: 0.55, blue: 0.92), Color(red: 0.20, green: 0.78, blue: 0.84)],
                             loadingKey: "daily-qq",
                             emphasized: true,
@@ -1124,7 +1129,7 @@ struct DiscoverView: View {
                             title: "酷狗漫游",
                             subtitle: "私人漫游 · 点开直接播放",
                             icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
+                            coverURL: platformCover("酷狗", 0),
                             gradient: [Color(red: 0.08, green: 0.46, blue: 0.82), Color(red: 0.18, green: 0.72, blue: 0.72)],
                             loadingKey: "kugouFM",
                             emphasized: true,
@@ -1135,7 +1140,7 @@ struct DiscoverView: View {
                             title: "酷狗每日",
                             subtitle: "每天 6:00 更新",
                             icon: "calendar",
-                            coverURL: nil,
+                            coverURL: platformCover("酷狗", 1),
                             gradient: [Color(red: 0.08, green: 0.46, blue: 0.82), Color(red: 0.30, green: 0.70, blue: 0.95)],
                             loadingKey: "daily-kugou",
                             emphasized: true,
@@ -1150,7 +1155,7 @@ struct DiscoverView: View {
                             title: "汽水推荐",
                             subtitle: "默认推荐 · 点开直接播放",
                             icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
+                            coverURL: platformCover("汽水", 0),
                             gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.85, green: 0.25, blue: 0.55)],
                             loadingKey: "qishui-\(QishuiScene.defaultRecommendation.mode)",
                             emphasized: true,
@@ -1161,7 +1166,7 @@ struct DiscoverView: View {
                             title: "汽水每日",
                             subtitle: "默认推荐",
                             icon: "calendar",
-                            coverURL: nil,
+                            coverURL: platformCover("汽水", 1),
                             gradient: [Color(red: 0.98, green: 0.45, blue: 0.16), Color(red: 0.99, green: 0.72, blue: 0.25)],
                             loadingKey: "qishuiDaily",
                             emphasized: true,
@@ -1172,7 +1177,7 @@ struct DiscoverView: View {
                             title: "波点漫游",
                             subtitle: "私人漫游 · 点开直接播放",
                             icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
+                            coverURL: platformCover("波点", 0),
                             gradient: [Color(red: 0.20, green: 0.65, blue: 0.95), Color(red: 0.45, green: 0.35, blue: 0.98)],
                             loadingKey: "bodianFM",
                             emphasized: true,
@@ -1183,7 +1188,7 @@ struct DiscoverView: View {
                             title: "波点每日",
                             subtitle: "每天更新",
                             icon: "calendar",
-                            coverURL: nil,
+                            coverURL: platformCover("波点", 1),
                             gradient: [Color(red: 0.55, green: 0.35, blue: 0.98), Color(red: 0.35, green: 0.20, blue: 0.85)],
                             loadingKey: "daily-bodian",
                             emphasized: true,
@@ -1198,7 +1203,7 @@ struct DiscoverView: View {
                             title: "酷我漫游",
                             subtitle: "热门歌曲 · 点开直接播放",
                             icon: "wave.3.right.circle.fill",
-                            coverURL: nil,
+                            coverURL: platformCover("酷我", 0),
                             gradient: [Color(red: 0.95, green: 0.70, blue: 0.10), Color(red: 0.90, green: 0.45, blue: 0.12)],
                             loadingKey: "kuwoFM",
                             emphasized: true,
@@ -1224,6 +1229,7 @@ struct DiscoverView: View {
             BodianLoginSheet()
                 .environmentObject(theme)
         }
+        .task { await loadPlatformCardCovers() }
     }
 
     // MARK: - 听歌模式下方栏目（同 Coda 首页货架）
@@ -1773,7 +1779,7 @@ struct DiscoverView: View {
             icon: "shuffle.circle.fill",
             coverURL: nil,
             gradient: [Color(red: 0.45, green: 0.20, blue: 0.85), Color(red: 0.92, green: 0.30, blue: 0.62)],
-            loadingKey: "aggregateFM",
+            loadingKey: nil,
             emphasized: true
         ) {
             startAggregateRoaming()
@@ -1799,7 +1805,7 @@ struct DiscoverView: View {
                 .frame(width: 52, height: 52)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("跨平台聚合漫游")
+                    Text(aggregateRoamingLoading ? "正在开启聚合漫游…" : "跨平台聚合漫游")
                         .font(BeansFont.appFont(17, .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -1812,7 +1818,7 @@ struct DiscoverView: View {
 
                 Spacer(minLength: 0)
 
-                if recommendationActionLoading == "aggregateFM" {
+                if aggregateRoamingLoading {
                     ProgressView()
                         .frame(width: 44, height: 44)
                 } else {
@@ -1835,7 +1841,7 @@ struct DiscoverView: View {
             .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
         .buttonStyle(GlassPressButtonStyle(scale: 0.98))
-        .disabled(recommendationActionLoading != nil)
+        .disabled(aggregateRoamingLoading)
     }
 
     /// 波点漫游：登录了用私人漫游，没登录/拉不到就用波点首页推荐兜底，
@@ -1852,38 +1858,128 @@ struct DiscoverView: View {
     private func kuwoRoamingSongs() async -> [Song] {
         var keywords = (try? await AdditionalCatalogSearchAPI.hotKeywords(for: .kuwo)) ?? []
         if keywords.isEmpty { keywords = ["热门", "抖音热歌", "新歌"] }
+        // 三个关键词并行搜，不再串行等（串行最慢能拖 30 秒，聚合像点不动）。
+        let picked = Array(keywords.shuffled().prefix(3))
         var songs: [Song] = []
-        for keyword in keywords.shuffled().prefix(3) {
-            if let found = try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: keyword, limit: 15) {
-                songs.append(contentsOf: found)
+        await withTaskGroup(of: [Song].self) { group in
+            for keyword in picked {
+                group.addTask {
+                    (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: keyword, limit: 15)) ?? []
+                }
             }
+            for await found in group { songs.append(contentsOf: found) }
         }
         return Array(songs.shuffled().prefix(30))
     }
 
+    /// 单个平台取歌加超时：慢的平台超时跳过，不拖住整条聚合漫游
+    /// （2026-12-20 用户反馈「聚合漫游点不动」：此前等六个平台全回来才播，
+    /// 酷我串行搜索+汽水长超时，最慢能等几十秒，看着像没反应）。
+    private func roamingBucket(timeoutSeconds: Double = 6,
+                               _ work: @escaping () async -> [Song]) async -> [Song] {
+        await withTaskGroup(of: [Song]?.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                return nil
+            }
+            for await result in group {
+                if let result {
+                    group.cancelAll()
+                    return result
+                }
+                // 超时先到：不等慢平台了
+                group.cancelAll()
+                return []
+            }
+            return []
+        }
+    }
+
+    /// 首页大卡封面：预载各平台推荐歌的封面图（2026-12-20 用户反馈大卡纯色没图）。
+    /// 拉不到的平台保留渐变底，不占位假图；音质/取流不动。
+    private func platformCover(_ platform: String, _ index: Int) -> URL? {
+        guard let urls = platformCardCovers[platform], !urls.isEmpty else { return nil }
+        return urls[index % urls.count]
+    }
+
+    private func loadPlatformCardCovers() async {
+        guard !platformCardCoversLoaded else { return }
+        platformCardCoversLoaded = true
+        let neteaseLoggedIn = auth.isLoggedIn
+        let qqLoggedIn = QQMusicAuth.shared.isLoggedIn
+        let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn
+        let qishuiLoggedIn = qishuiAPI.isLoggedIn
+        async let netease = roamingBucket {
+            neteaseLoggedIn ? ((try? await NetEaseAPI.shared.dailyRecommend()) ?? []) : []
+        }
+        async let qq = roamingBucket {
+            qqLoggedIn ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 10)) ?? []) : []
+        }
+        async let kugou = roamingBucket {
+            kugouLoggedIn ? await loadKugouDailySongs(limit: 10) : []
+        }
+        async let qishui = roamingBucket {
+            qishuiLoggedIn ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
+        }
+        async let bodian = roamingBucket {
+            (try? await bodianAPI.dailySongs(limit: 10)) ?? []
+        }
+        async let kuwo = roamingBucket {
+            (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: "热门", limit: 10)) ?? []
+        }
+        let fetched: [(String, [Song])] = [
+            ("网易云", await netease), ("QQ音乐", await qq), ("酷狗", await kugou),
+            ("汽水", await qishui), ("波点", await bodian), ("酷我", await kuwo),
+        ]
+        var covers: [String: [URL]] = [:]
+        for (platform, songs) in fetched {
+            var seen = Set<String>()
+            let urls = songs.compactMap(\.coverURL).filter { seen.insert($0.absoluteString).inserted }
+            if !urls.isEmpty { covers[platform] = urls }
+        }
+        platformCardCovers = covers
+        BeansLogger.shared.log(
+            "首页大卡封面：\(covers.map { "\($0.key)\($0.value.count)张" }.sorted().joined(separator: "/"))",
+            level: .info)
+    }
+
     /// 跨平台聚合漫游：并行拉已登录各平台的私人漫游/猜你喜欢/汽水推荐，
-    /// 按平台轮流交错、歌名+歌手去重，凑满 60 首直接播放（同 Coda）。
-    /// 音质走各平台原有取流逻辑，不降音质。
+    /// 每平台 6 秒超时跳过，按平台轮流交错、歌名+歌手去重，凑满 60 首直接播放。
+    /// 点下立刻给提示；音质走各平台原有取流逻辑，不降音质。
     private func startAggregateRoaming() {
-        guard recommendationActionLoading == nil else { return }
+        guard !aggregateRoamingLoading else {
+            ToastCenter.shared.show("聚合漫游正在开启…")
+            return
+        }
         let neteaseLoggedIn = auth.isLoggedIn
         let qqLoggedIn = QQMusicAuth.shared.isLoggedIn
         let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn
         let qishuiLoggedIn = qishuiAPI.isLoggedIn
         let bodianLoggedIn = bodianAPI.isLoggedIn
-        recommendationActionLoading = "aggregateFM"
+        aggregateRoamingLoading = true
+        BeansHaptics.tap()
+        ToastCenter.shared.show("正在开启聚合漫游…")
         Task { @MainActor in
-            defer { recommendationActionLoading = nil }
-            async let neteaseSongs: [Song] = neteaseLoggedIn
-                ? ((try? await NetEaseAPI.shared.personalFM(limit: 30)) ?? []) : []
-            async let qqSongs: [Song] = qqLoggedIn
-                ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 30)) ?? []) : []
-            async let kugouSongs: [Song] = kugouLoggedIn
-                ? ((try? await KugouMusicAPI.shared.personalFM(limit: 30)) ?? []) : []
-            async let qishuiSongs: [Song] = qishuiLoggedIn
-                ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
-            async let bodianSongs: [Song] = bodianRoamingSongs(loggedIn: bodianLoggedIn)
-            async let kuwoSongs: [Song] = kuwoRoamingSongs()
+            defer { aggregateRoamingLoading = false }
+            async let neteaseSongs = roamingBucket {
+                neteaseLoggedIn ? ((try? await NetEaseAPI.shared.personalFM(limit: 30)) ?? []) : []
+            }
+            async let qqSongs = roamingBucket {
+                qqLoggedIn ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 30)) ?? []) : []
+            }
+            async let kugouSongs = roamingBucket {
+                kugouLoggedIn ? ((try? await KugouMusicAPI.shared.personalFM(limit: 30)) ?? []) : []
+            }
+            async let qishuiSongs = roamingBucket {
+                qishuiLoggedIn ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
+            }
+            async let bodianSongs = roamingBucket {
+                await bodianRoamingSongs(loggedIn: bodianLoggedIn)
+            }
+            async let kuwoSongs = roamingBucket {
+                await kuwoRoamingSongs()
+            }
             let buckets = await [neteaseSongs, qqSongs, kugouSongs, qishuiSongs, bodianSongs, kuwoSongs]
                 .filter { !$0.isEmpty }
             var seen = Set<String>()
