@@ -13,6 +13,12 @@ struct PlatformPluginSheet: View {
     @EnvironmentObject private var theme: ThemeStore
     @EnvironmentObject private var auth: AuthStore
     @ObservedObject private var registry = PluginPlatformRegistry.shared
+    @ObservedObject private var platformPrefs = PlatformPreferenceStore.shared
+    @ObservedObject private var qqAuth = QQMusicAuth.shared
+    @ObservedObject private var kugouAuth = KugouMusicAuth.shared
+    @ObservedObject private var qishuiAuth = QishuiMusicAPI.shared
+    @ObservedObject private var bodianAuth = BodianMusicAPI.shared
+    @ObservedObject private var bilibiliAuth = BilibiliAuth.shared
     @State private var showFilePicker = false
     @State private var showURLInstall = false
     @State private var installURLText = ""
@@ -20,6 +26,13 @@ struct PlatformPluginSheet: View {
     @State private var statusText: String?
     @State private var loginPlatformID: String?
     @State private var uninstallPluginID: String?
+    @State private var logoutPlatformID: String?
+
+    /// 与「平台显示」同一份顺序（用户在那边拖的顺序这边也一样）。
+    private var orderedPlatforms: [PluginPlatformRegistry.Platform] {
+        let ids = platformPrefs.orderedPlatformIDs(existing: registry.platforms.map(\.id))
+        return ids.compactMap { id in registry.platforms.first { $0.id == id } }
+    }
 
     var body: some View {
         NavigationView {
@@ -33,9 +46,9 @@ struct PlatformPluginSheet: View {
 
                     sectionTitle("已安装")
                     card {
-                        ForEach(Array(registry.platforms.enumerated()), id: \.element.id) { index, platform in
+                        ForEach(Array(orderedPlatforms.enumerated()), id: \.element.id) { index, platform in
                             platformRow(platform)
-                            if index < registry.platforms.count - 1 {
+                            if index < orderedPlatforms.count - 1 {
                                 divider
                             }
                         }
@@ -104,6 +117,21 @@ struct PlatformPluginSheet: View {
         )) { target in
             loginSheet(for: target.id)
         }
+        .confirmationDialog(logoutDialogTitle,
+                            isPresented: Binding(
+                                get: { logoutPlatformID != nil },
+                                set: { if !$0 { logoutPlatformID = nil } }
+                            ), titleVisibility: .visible) {
+            Button("重新登录") {
+                if let logoutPlatformID { loginPlatformID = logoutPlatformID }
+                logoutPlatformID = nil
+            }
+            Button("退出登录", role: .destructive) {
+                if let logoutPlatformID { logoutNative(logoutPlatformID) }
+                logoutPlatformID = nil
+            }
+            Button("取消", role: .cancel) { logoutPlatformID = nil }
+        }
         .confirmationDialog("卸载这个插件？对应平台和登录入口会消失。",
                             isPresented: Binding(
                                 get: { uninstallPluginID != nil },
@@ -142,6 +170,51 @@ struct PlatformPluginSheet: View {
         }
     }
 
+    /// 内置平台的原生登录昵称（登录态在各自 Auth 里，不在插件里）。
+    /// 旧「账号登录」页删掉后，登录状态统一在这一页看。
+    private func nativeNickname(for platformID: String) -> String? {
+        switch platformID {
+        case "netease":
+            return auth.isLoggedIn ? (auth.user?.nickname ?? "已登录") : nil
+        case "qq":
+            return qqAuth.isLoggedIn ? (qqAuth.nickname.isEmpty ? "已登录" : qqAuth.nickname) : nil
+        case "kugou":
+            return kugouAuth.isLoggedIn ? (kugouAuth.nickname.isEmpty ? "已登录" : kugouAuth.nickname) : nil
+        case "qishui":
+            return qishuiAuth.isLoggedIn ? qishuiAuth.nickname : nil
+        case "bodian":
+            return bodianAuth.isLoggedIn ? (bodianAuth.nickname.isEmpty ? "已登录" : bodianAuth.nickname) : nil
+        case "bilibili":
+            return bilibiliAuth.isLoggedIn ? (bilibiliAuth.nickname.isEmpty ? "已登录" : bilibiliAuth.nickname) : nil
+        default:
+            return nil
+        }
+    }
+
+    private var logoutDialogTitle: String {
+        guard let logoutPlatformID,
+              let platform = registry.platform(id: logoutPlatformID) else { return "" }
+        let nickname = nativeNickname(for: logoutPlatformID) ?? ""
+        return "\(platform.name)已登录：\(nickname)"
+    }
+
+    private func logoutNative(_ platformID: String) {
+        switch platformID {
+        case "netease":
+            auth.logout()
+            WebLoginDataCleaner.clearNetEase()
+        case "qq":
+            qqAuth.logout()
+            WebLoginDataCleaner.clearQQMusic()
+        case "kugou":
+            kugouAuth.logout()
+            WebLoginDataCleaner.clearKugou()
+        default:
+            return
+        }
+        ToastCenter.shared.show("已退出登录")
+    }
+
     private func detail(for platform: PluginPlatformRegistry.Platform) -> String {
         var parts: [String] = []
         if platform.isBuiltIn, platform.pluginID == nil {
@@ -149,7 +222,7 @@ struct PlatformPluginSheet: View {
         } else if let version = platform.pluginVersion {
             parts.append(platform.isBuiltIn ? "内置 + 插件 \(version)" : "插件 \(version)")
         }
-        if let nickname = platform.pluginNickname {
+        if let nickname = nativeNickname(for: platform.id) ?? platform.pluginNickname {
             parts.append("已登录：\(nickname)")
         } else if let error = platform.runtimeError {
             parts.append("启动失败：\(error)")
@@ -167,7 +240,12 @@ struct PlatformPluginSheet: View {
                 .frame(width: 9, height: 9)
             Button {
                 BeansHaptics.tap()
-                loginPlatformID = platform.id
+                if ["netease", "qq", "kugou"].contains(platform.id),
+                   nativeNickname(for: platform.id) != nil {
+                    logoutPlatformID = platform.id
+                } else {
+                    loginPlatformID = platform.id
+                }
             } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(platform.name)
@@ -184,7 +262,13 @@ struct PlatformPluginSheet: View {
             .buttonStyle(.plain)
             Toggle("", isOn: Binding(
                 get: { platform.enabled },
-                set: { registry.setEnabled($0, platformID: platform.id) }
+                set: { enabled in
+                    registry.setEnabled(enabled, platformID: platform.id)
+                    // 与「平台显示」同步：这边停用，那边也隐藏。
+                    if let provider = SearchProvider(pluginPlatformID: platform.id) {
+                        platformPrefs.set(provider, enabled: enabled)
+                    }
+                }
             ))
             .labelsHidden()
             // 每行右边都留一样宽的卸载位（没插件的行留空），

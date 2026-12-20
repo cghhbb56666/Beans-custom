@@ -136,8 +136,8 @@ struct ProfileView: View {
 
     @State private var showHistory = false
 
-    /// 统一账号登录面板（网易云 + QQ 音乐整合）
-    @State private var showAccountHub = false
+    /// 平台插件页（登录也在这里：点平台登录，旧账号登录页已删）
+    @State private var showPlatformPlugins = false
     /// 设置页（外观 + 歌词翻译等）
     @State private var showSettings = false
     /// 只在开发者设备的“我的”页面底部显示。
@@ -497,6 +497,11 @@ struct ProfileView: View {
                 .environmentObject(auth)
                 .environmentObject(theme)
         }
+        .sheet(isPresented: $showPlatformPlugins) {
+            PlatformPluginSheet()
+                .environmentObject(auth)
+                .environmentObject(theme)
+        }
         .sheet(isPresented: $showFeedback) {
             FeedbackSheet()
                 .environmentObject(theme)
@@ -777,8 +782,8 @@ struct ProfileView: View {
         VStack(spacing: 16) {
             Button {
                 BeansHaptics.tap()
-                // 统一账号面板：网易云 + QQ 音乐登录整合在一起
-                showAccountHub = true
+                // 登录统一在插件页：点平台行登录
+                showPlatformPlugins = true
             } label: {
                 HStack(spacing: 14) {
                     // 头像：主题渐变描边环
@@ -921,9 +926,9 @@ struct ProfileView: View {
                 featureCell(icon: "clock.arrow.circlepath", title: "播放历史", subtitle: String(format: NSLocalizedString("最近播放 %d 首", comment: ""), player.history.count)) {
                     showHistory = true
                 }
-                featureCell(icon: hasVisibleAccountLogin ? "checkmark.seal.fill" : "globe", title: isEnglish ? "Accounts and Sign-in" : "账号与登录", subtitle: hasVisibleAccountLogin ? accountStatusLine : (isEnglish ? "Sign in to \(displayPlatformSummary)" : "登录 \(displayPlatformSummary)")) {
+                featureCell(icon: "puzzlepiece.extension.fill", title: isEnglish ? "Plugins" : "插件", subtitle: hasVisibleAccountLogin ? accountStatusLine : (isEnglish ? "Tap a platform to sign in" : "点平台登录 · 全平台都在这里")) {
                     BeansHaptics.tap()
-                    showAccountHub = true
+                    showPlatformPlugins = true
                 }
             }
         }
@@ -1526,494 +1531,6 @@ struct CommunityQRSheet: View {
     }
 }
 
-// MARK: - 统一账号登录面板（网易云 + QQ 音乐整合）
-
-private struct PluginLoginTarget: Identifiable { let id: String }
-
-struct AccountHubSheet: View {
-    @EnvironmentObject private var theme: ThemeStore
-    @EnvironmentObject private var auth: AuthStore
-    @ObservedObject private var qqAuth = QQMusicAuth.shared
-    @ObservedObject private var kugouAuth = KugouMusicAuth.shared
-    @ObservedObject private var qishuiAuth = QishuiMusicAPI.shared
-    @ObservedObject private var bilibiliAuth = BilibiliAuth.shared
-    @ObservedObject private var bodianAuth = BodianMusicAPI.shared
-    @ObservedObject private var platformPrefs = PlatformPreferenceStore.shared
-    @ObservedObject private var pluginRegistry = PluginPlatformRegistry.shared
-    @AppStorage("beans.language") private var languageRaw = AppLanguage.chinese.rawValue
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var pluginLoginID: String?
-    @State private var showNeteaseLogin = false
-    @State private var showQQLogin = false
-    @State private var showKugouLogin = false
-    @State private var showQishuiLogin = false
-    @State private var showBilibiliLogin = false
-    @State private var showBodianLogin = false
-    @State private var confirmNeteaseLogout = false
-    @State private var confirmQQLogout = false
-    @State private var confirmKugouLogout = false
-    @State private var confirmQishuiLogout = false
-    @State private var confirmBilibiliLogout = false
-    @State private var confirmBodianLogout = false
-
-    private var isEnglish: Bool { languageRaw == AppLanguage.english.rawValue }
-    private var displayPlatformSummary: String {
-        if !isEnglish { return platformPrefs.summaryText }
-        return platformPrefs.enabledSearchProviders.map { provider in
-            switch provider {
-            case .netease: return "NetEase Cloud Music"
-            case .qq: return "QQ Music"
-            case .kugou: return "Kugou Music"
-            case .qishui: return "Qishui Music"
-            case .bilibili: return "Bilibili"
-            case .bodian: return "Bodian Music"
-            }
-        }.joined(separator: " / ")
-    }
-
-    var body: some View {
-        BeansNavigationStack {
-            ZStack {
-                GlassBackdrop(customColor: theme.backgroundSyncAll ? theme.customBackground : nil)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        SectionHeader(title: "账号")
-                        // 只留插件一套列表（2026-12-20 照 Coda 搬）：装了哪个
-                        // 平台插件，这里自动出现对应平台+登录入口；内置平台
-                        // 合并去重，已登录账号登录态原地保留不用重登。
-                        ForEach(pluginRegistry.platforms.filter(\.enabled)) { platform in
-                            accountCard(for: platform)
-                        }
-                    }
-                    .padding(16)
-                }
-                .beansScrollIndicatorsHidden()
-            }
-            .navigationTitle("账号登录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
-        .sheet(isPresented: $showNeteaseLogin) {
-            LoginView()
-                .environmentObject(auth)
-                .environmentObject(theme)
-        }
-        .sheet(isPresented: $showQQLogin) {
-            QQLoginSheet()
-                .environmentObject(theme)
-        }
-        .sheet(isPresented: $showKugouLogin) {
-            KugouLoginSheet()
-                .environmentObject(theme)
-        }
-        .sheet(isPresented: $showQishuiLogin) {
-            QishuiLoginSheet()
-                .environmentObject(theme)
-        }
-        .sheet(isPresented: $showBilibiliLogin) {
-            BilibiliLoginSheet().environmentObject(theme)
-        }
-        .sheet(isPresented: $showBodianLogin) {
-            BodianLoginSheet().environmentObject(theme)
-        }
-        .sheet(item: Binding(
-            get: { pluginLoginID.map { PluginLoginTarget(id: $0) } },
-            set: { pluginLoginID = $0?.id }
-        )) { target in
-            PluginLoginSheet(platformID: target.id)
-        }
-        .onAppear {
-            pluginRegistry.loadIfNeeded()
-            Task { await pluginRegistry.reload() }
-        }
-        .confirmationDialog("退出网易云登录？", isPresented: $confirmNeteaseLogout, titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) {
-                auth.logout()
-                WebLoginDataCleaner.clearNetEase()
-                ToastCenter.shared.show("已退出网易云账号")
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("退出 QQ 音乐？", isPresented: $confirmQQLogout, titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) {
-                qqAuth.logout()
-                WebLoginDataCleaner.clearQQMusic()
-                ToastCenter.shared.show("已退出 QQ 音乐")
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("退出酷狗音乐？", isPresented: $confirmKugouLogout, titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) {
-                kugouAuth.logout()
-                WebLoginDataCleaner.clearKugou()
-                ToastCenter.shared.show("已退出酷狗音乐")
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("退出汽水音乐？", isPresented: $confirmQishuiLogout, titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) {
-                qishuiAuth.logout()
-                NotificationCenter.default.post(name: .beansQishuiLoginDidUpdate, object: nil)
-                ToastCenter.shared.show("已退出汽水音乐")
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("退出哔哩哔哩？", isPresented: $confirmBilibiliLogout, titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) {
-                bilibiliAuth.logout()
-                ToastCenter.shared.show("已退出哔哩哔哩账号")
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("退出波点音乐？", isPresented: $confirmBodianLogout, titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) {
-                bodianAuth.logout()
-                ToastCenter.shared.show("已退出波点音乐")
-            }
-            Button("取消", role: .cancel) {}
-        }
-    }
-
-    @ViewBuilder
-    private func accountCard(for platform: PluginPlatformRegistry.Platform) -> some View {
-        switch platform.id {
-        case "netease": neteaseCard
-        case "qq": qqCard
-        case "kugou": kugouCard
-        case "qishui": qishuiCard
-        case "bodian": bodianCard
-        case "bilibili": bilibiliCard
-        default: pluginCard(platform)
-        }
-    }
-
-    /// 插件带来的平台（Apple Music / 酷我 / 咪咕等）：点开插件登录。
-    private func pluginCard(_ platform: PluginPlatformRegistry.Platform) -> some View {
-        Button {
-            BeansHaptics.tap()
-            pluginLoginID = platform.id
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(LinearGradient(colors: [Color(red: 0.98, green: 0.45, blue: 0.20), Color(red: 0.85, green: 0.25, blue: 0.45)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 48, height: 48)
-                    Text(String(platform.shortName.prefix(1)))
-                        .font(BeansFont.appFont(20, .bold))
-                        .foregroundStyle(.white)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(platform.name)
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                    Text(pluginCardDetail(platform))
-                        .font(BeansFont.appFont(12))
-                        .foregroundStyle(Color.beansComment)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                }
-                Spacer()
-                Text(platform.hasPluginSession ? "已登录" : "登录")
-                    .font(BeansFont.appFont(13, .medium))
-                    .foregroundStyle(platform.hasPluginSession ? Color.beansComment : Color.beansAmber)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background { BeansSurface(shape: Capsule()) }
-            }
-            .padding(14)
-            .background { BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)) }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
-    }
-
-    private func pluginCardDetail(_ platform: PluginPlatformRegistry.Platform) -> String {
-        if let nickname = platform.pluginNickname { return nickname }
-        if platform.pluginID == nil {
-            return platform.id == "kuwo" ? "未登录 · 装酷我插件后可登录" : "未登录"
-        }
-        if let error = platform.runtimeError { return "插件启动失败：\(error)" }
-        return platform.runtimeReady ? "未登录 · 点开登录" : "插件正在启动…"
-    }
-
-    /// 网易云账号卡片
-    private var neteaseCard: some View {
-        Button {
-            BeansHaptics.tap()
-            if auth.isLoggedIn { confirmNeteaseLogout = true } else { showNeteaseLogin = true }
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(.white.opacity(0.06))
-                        .frame(width: 48, height: 48)
-                    Image("BrandNetease")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 48, height: 48)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("网易云音乐")
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                    HStack(spacing: 6) {
-                        Group {
-                            if auth.isLoggedIn {
-                                Text(auth.user?.nickname ?? NSLocalizedString("已登录", comment: ""))
-                            } else {
-                                Text(LocalizedStringKey("未登录 · 扫码登录同步歌单"))
-                            }
-                        }
-                        .font(BeansFont.appFont(12))
-                        .foregroundStyle(Color.beansComment)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                        if auth.isLoggedIn, let badge = auth.user?.vipBadge {
-                            VIPBadgeView(text: badge)
-                        }
-                    }
-                }
-                Spacer()
-                Text(auth.isLoggedIn ? "退出" : "登录")
-                    .font(BeansFont.appFont(13, .medium))
-                    .foregroundStyle(auth.isLoggedIn ? Color.red : Color.beansAmber)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background { BeansSurface(shape: Capsule()) }
-            }
-            .padding(14)
-            .background {
-                                BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
-    }
-
-    /// QQ 音乐账号卡片
-    private var qqCard: some View {
-        Button {
-            BeansHaptics.tap()
-            if qqAuth.isLoggedIn { confirmQQLogout = true } else { showQQLogin = true }
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(.white.opacity(0.06))
-                        .frame(width: 48, height: 48)
-                    Image("BrandQQ")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 48, height: 48)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("QQ 音乐")
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                    HStack(spacing: 6) {
-                        Group {
-                            if qqAuth.isLoggedIn {
-                                Text(qqAuth.nickname.isEmpty ? NSLocalizedString("已登录", comment: "") : qqAuth.nickname)
-                            } else {
-                                Text(LocalizedStringKey("未登录 · 网页 / 扫码 / Cookie 登录"))
-                            }
-                        }
-                        .font(BeansFont.appFont(12))
-                        .foregroundStyle(Color.beansComment)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                        if qqAuth.isLoggedIn, let badge = qqAuth.vipBadge {
-                            VIPBadgeView(text: badge)
-                        }
-                    }
-                }
-                Spacer()
-                Text(qqAuth.isLoggedIn ? "退出" : "登录")
-                    .font(BeansFont.appFont(13, .medium))
-                    .foregroundStyle(qqAuth.isLoggedIn ? Color.red : Color.beansAmber)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background { BeansSurface(shape: Capsule()) }
-            }
-            .padding(14)
-            .background {
-                                BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
-    }
-
-    private var kugouCard: some View {
-        Button {
-            BeansHaptics.tap()
-            if kugouAuth.isLoggedIn { confirmKugouLogout = true } else { showKugouLogin = true }
-        } label: {
-            HStack(spacing: 14) {
-                Image("BrandKugou")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: Color(red: 0.08, green: 0.43, blue: 1.0).opacity(0.22), radius: 10, y: 4)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("酷狗音乐")
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                    HStack(spacing: 6) {
-                        Group {
-                            if kugouAuth.isLoggedIn {
-                                Text(kugouAuth.nickname.isEmpty ? NSLocalizedString("已登录", comment: "") : kugouAuth.nickname)
-                            } else {
-                                Text(LocalizedStringKey("未登录 · App 扫码同步歌单"))
-                            }
-                        }
-                        .font(BeansFont.appFont(12))
-                        .foregroundStyle(Color.beansComment)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                        if kugouAuth.isLoggedIn, let badge = kugouAuth.vipBadge {
-                            VIPBadgeView(text: badge)
-                        }
-                    }
-                }
-                Spacer()
-                Text(kugouAuth.isLoggedIn ? "退出" : "登录")
-                    .font(BeansFont.appFont(13, .medium))
-                    .foregroundStyle(kugouAuth.isLoggedIn ? Color.red : Color.beansAmber)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background { BeansSurface(shape: Capsule()) }
-            }
-            .padding(14)
-            .background {
-                BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
-    }
-
-
-    private var qishuiCard: some View {
-        Button {
-            BeansHaptics.tap()
-            if qishuiAuth.isLoggedIn { confirmQishuiLogout = true } else { showQishuiLogin = true }
-        } label: {
-            HStack(spacing: 14) {
-                Image("BrandQishui")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("汽水音乐")
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                    Text(qishuiAuth.isLoggedIn ? qishuiAuth.nickname : "未登录 · App 扫码开启漫游")
-                        .font(BeansFont.appFont(12))
-                        .foregroundStyle(Color.beansComment)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                }
-                Spacer()
-                Text(qishuiAuth.isLoggedIn ? "退出" : "登录")
-                    .font(BeansFont.appFont(13, .medium))
-                    .foregroundStyle(qishuiAuth.isLoggedIn ? Color.red : Color.beansAmber)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background { BeansSurface(shape: Capsule()) }
-            }
-            .padding(14)
-            .background { BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)) }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
-    }
-
-    private var bodianCard: some View {
-        Button {
-            BeansHaptics.tap()
-            if bodianAuth.isLoggedIn { confirmBodianLogout = true } else { showBodianLogin = true }
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(LinearGradient(colors: [Color(red: 0.20, green: 0.65, blue: 0.95), Color(red: 0.45, green: 0.35, blue: 0.98)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 48, height: 48)
-                    Text("波")
-                        .font(BeansFont.appFont(20, .bold))
-                        .foregroundStyle(.white)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("波点音乐")
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                    Text(bodianAuth.isLoggedIn ? (bodianAuth.nickname.isEmpty ? "已登录" : bodianAuth.nickname) : "未登录 · App 扫码开启漫游")
-                        .font(BeansFont.appFont(12))
-                        .foregroundStyle(Color.beansComment)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                }
-                Spacer()
-                Text(bodianAuth.isLoggedIn ? "退出" : "登录")
-                    .font(BeansFont.appFont(13, .medium))
-                    .foregroundStyle(bodianAuth.isLoggedIn ? Color.red : Color.beansAmber)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background { BeansSurface(shape: Capsule()) }
-            }
-            .padding(14)
-            .background { BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)) }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
-    }
-
-    private var bilibiliCard: some View {
-        Button {
-            BeansHaptics.tap()
-            if bilibiliAuth.isLoggedIn { confirmBilibiliLogout = true } else { showBilibiliLogin = true }
-        } label: {
-            HStack(spacing: 14) {
-                Image("BrandBilibili")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("哔哩哔哩")
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                    Text(bilibiliAuth.isLoggedIn ? (bilibiliAuth.nickname.isEmpty ? "已登录" : bilibiliAuth.nickname) : "未登录 · 扫码同步收藏夹")
-                        .font(BeansFont.appFont(12))
-                        .foregroundStyle(Color.beansComment)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                }
-                Spacer()
-                Text(bilibiliAuth.isLoggedIn ? "退出" : "登录")
-                    .font(BeansFont.appFont(13, .medium))
-                    .foregroundStyle(bilibiliAuth.isLoggedIn ? Color.red : Color.beansAmber)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background { BeansSurface(shape: Capsule()) }
-            }
-            .padding(14)
-            .background { BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)) }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
-    }
-}
-
 // MARK: - 设置页（外观 + 歌词翻译，从「我的」右上角齿轮进入）
 
 struct SettingsView: View {
@@ -2127,7 +1644,6 @@ struct SettingsView: View {
     @State private var backupIncludeWallpapers = false
     @State private var backupMessage: String?
     @State private var clearingImageCache = false
-    @State private var showAccountHub = false
     @State private var showFeedback = false
     @State private var showDiagnostics = false
     @State private var checkingUpdate = false
@@ -2540,11 +2056,6 @@ struct SettingsView: View {
                 .environmentObject(auth)
                 .environmentObject(theme)
         }
-        .sheet(isPresented: $showAccountHub) {
-            AccountHubSheet()
-                .environmentObject(auth)
-                .environmentObject(theme)
-        }
         .sheet(isPresented: $showFeedback) {
             FeedbackSheet()
                 .environmentObject(theme)
@@ -2685,8 +2196,6 @@ struct SettingsView: View {
     private var coreSettingsGroup: some View {
         if showAccountSettings || showAppearanceSettings || showPlatformSettings {
             SettingsCatalogGroup {
-                if showAccountSettings { accountSection }
-                if showAccountSettings { catalogDivider }
                 if showAccountSettings { pluginSection }
                 if showAccountSettings && (showAppearanceSettings || showPlatformSettings) { catalogDivider }
                 if showAppearanceSettings { appearanceSection }
@@ -2904,35 +2413,8 @@ struct SettingsView: View {
         }
     }
 
-    private var accountSection: some View {
-        Button {
-            BeansHaptics.tap()
-            showAccountHub = true
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "person.crop.circle.badge.checkmark")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Color.beansAmber)
-                    .frame(width: 30)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(beansLocalized("账号登录", "Account sign-in"))
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.beansComment.opacity(0.65))
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 14)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(GlassPressButtonStyle(scale: 0.98))
-    }
-
-    /// 插件入口（2026-12-20 用户反馈「插件入口没看到」）：此前导入藏在
-    /// 「音源与音质」展开里太深，现与账号登录并排放在「我的」页显眼处。
+    /// 插件入口：旧「账号登录」入口已删（2026-12-20 用户拍板），
+    /// 登录统一在插件页点平台行完成，这里是唯一入口。
     /// 打开平台插件页（仿 Coda 截图：已安装 + 文件/网址/插件源安装），
     /// 不是音源插件；音源插件在平台插件页底部单独入口。Coda 平台插件
     /// 运行时为下一大批（酷我先行、再 Apple Music，不加 Spotify）。
@@ -2950,7 +2432,7 @@ struct SettingsView: View {
                     Text(beansLocalized("插件", "Plugins"))
                         .font(BeansFont.appFont(15, .semibold))
                         .foregroundStyle(Color.beansLabel)
-                    Text("平台插件 · 已安装 / 文件 / 网址 / 插件源")
+                    Text("点平台登录 · 已安装 / 文件 / 网址 / 插件源")
                         .font(BeansFont.appFont(11))
                         .foregroundStyle(Color.beansComment)
                 }
