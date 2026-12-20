@@ -1535,6 +1535,7 @@ struct AccountHubSheet: View {
     @ObservedObject private var kugouAuth = KugouMusicAuth.shared
     @ObservedObject private var qishuiAuth = QishuiMusicAPI.shared
     @ObservedObject private var bilibiliAuth = BilibiliAuth.shared
+    @ObservedObject private var bodianAuth = BodianMusicAPI.shared
     @ObservedObject private var platformPrefs = PlatformPreferenceStore.shared
     @AppStorage("beans.language") private var languageRaw = AppLanguage.chinese.rawValue
     @Environment(\.dismiss) private var dismiss
@@ -1544,11 +1545,13 @@ struct AccountHubSheet: View {
     @State private var showKugouLogin = false
     @State private var showQishuiLogin = false
     @State private var showBilibiliLogin = false
+    @State private var showBodianLogin = false
     @State private var confirmNeteaseLogout = false
     @State private var confirmQQLogout = false
     @State private var confirmKugouLogout = false
     @State private var confirmQishuiLogout = false
     @State private var confirmBilibiliLogout = false
+    @State private var confirmBodianLogout = false
 
     private var isEnglish: Bool { languageRaw == AppLanguage.english.rawValue }
     private var displayPlatformSummary: String {
@@ -1576,6 +1579,7 @@ struct AccountHubSheet: View {
                         if platformPrefs.isEnabled(SearchProvider.qq) { qqCard }
                         if platformPrefs.isEnabled(SearchProvider.kugou) { kugouCard }
                         if platformPrefs.isEnabled(SearchProvider.qishui) { qishuiCard }
+                        if platformPrefs.isEnabled(SearchProvider.bodian) { bodianCard }
                         if platformPrefs.isEnabled(SearchProvider.bilibili) {
                             bilibiliCard
                         }
@@ -1611,6 +1615,9 @@ struct AccountHubSheet: View {
         }
         .sheet(isPresented: $showBilibiliLogin) {
             BilibiliLoginSheet().environmentObject(theme)
+        }
+        .sheet(isPresented: $showBodianLogin) {
+            BodianLoginSheet().environmentObject(theme)
         }
         .confirmationDialog("退出网易云登录？", isPresented: $confirmNeteaseLogout, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) {
@@ -1648,6 +1655,13 @@ struct AccountHubSheet: View {
             Button("退出登录", role: .destructive) {
                 bilibiliAuth.logout()
                 ToastCenter.shared.show("已退出哔哩哔哩账号")
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("退出波点音乐？", isPresented: $confirmBodianLogout, titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) {
+                bodianAuth.logout()
+                ToastCenter.shared.show("已退出波点音乐")
             }
             Button("取消", role: .cancel) {}
         }
@@ -1839,6 +1853,45 @@ struct AccountHubSheet: View {
                 Text(qishuiAuth.isLoggedIn ? "退出" : "登录")
                     .font(BeansFont.appFont(13, .medium))
                     .foregroundStyle(qishuiAuth.isLoggedIn ? Color.red : Color.beansAmber)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background { BeansSurface(shape: Capsule()) }
+            }
+            .padding(14)
+            .background { BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
+    }
+
+    private var bodianCard: some View {
+        Button {
+            BeansHaptics.tap()
+            if bodianAuth.isLoggedIn { confirmBodianLogout = true } else { showBodianLogin = true }
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(LinearGradient(colors: [Color(red: 0.20, green: 0.65, blue: 0.95), Color(red: 0.45, green: 0.35, blue: 0.98)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 48, height: 48)
+                    Text("波")
+                        .font(BeansFont.appFont(20, .bold))
+                        .foregroundStyle(.white)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("波点音乐")
+                        .font(BeansFont.appFont(15, .semibold))
+                        .foregroundStyle(Color.beansLabel)
+                    Text(bodianAuth.isLoggedIn ? (bodianAuth.nickname.isEmpty ? "已登录" : bodianAuth.nickname) : "未登录 · App 扫码开启漫游")
+                        .font(BeansFont.appFont(12))
+                        .foregroundStyle(Color.beansComment)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer()
+                Text(bodianAuth.isLoggedIn ? "退出" : "登录")
+                    .font(BeansFont.appFont(13, .medium))
+                    .foregroundStyle(bodianAuth.isLoggedIn ? Color.red : Color.beansAmber)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
                     .background { BeansSurface(shape: Capsule()) }
