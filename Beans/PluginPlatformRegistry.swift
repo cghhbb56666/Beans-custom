@@ -39,6 +39,7 @@ final class PluginPlatformRegistry: ObservableObject {
     static var builtInIDs: Set<String> { Set(builtInPlatforms.map(\.id)) }
 
     @Published private(set) var platforms: [Platform] = []
+    nonisolated(unsafe) static var installedEnabledIDs: Set<String> = []
     @Published private(set) var loaded = false
 
     private var runtimes: [String: PluginRuntime] = [:]
@@ -139,6 +140,7 @@ final class PluginPlatformRegistry: ObservableObject {
             }
         }
         platforms = byID.values.sorted { $0.name < $1.name }
+        Self.installedEnabledIDs = Set(platforms.filter(\.enabled).map(\.id))
     }
 
     private func startRuntime(_ manifest: PluginManifest) async {
@@ -416,7 +418,7 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 直接用原 id+来源；Apple Music 等受 DRM/无原生取流的用负数 id，
     /// 靠播放器跨平台匹配在其它平台找同一首播（build42/44 已接）。
     /// 插件歌曲原始条目（播放时交回插件 getAudioSource 取流）。
-    static var pluginSongItems: [String: (platformID: String, item: JSONValue)] = [:]
+    nonisolated(unsafe) static var pluginSongItems: [String: (platformID: String, item: JSONValue)] = [:]
 
     static func pluginSong(_ item: JSONValue, platformID: String) -> Song? {
         guard let title = item["title"]?.string, !title.isEmpty else { return nil }

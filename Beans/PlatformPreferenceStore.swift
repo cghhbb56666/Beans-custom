@@ -49,8 +49,7 @@ final class PlatformPreferenceStore: ObservableObject {
 
     var enabledSearchProviders: [SearchProvider] {
         // build48 全插件：没装对应插件的平台不出现（内置已删）。
-        let installed = Set(PluginPlatformRegistry.shared.platforms
-            .filter(\.enabled).map(\.id))
+        let installed = PluginPlatformRegistry.installedEnabledIDs
         return orderedSearchProviders.filter {
             selectedRaw.contains($0.rawValue) && installed.contains($0.pluginPlatformID)
         }
