@@ -20,6 +20,25 @@ private struct HomeDiscoveryShelf: Identifiable {
     var id: String { title }
 }
 
+/// 聚合漫游单平台竞速门：工作和超时谁先到谁恢复 continuation，
+/// 只恢复一次；慢请求不阻塞（2026-12-20 build36 点不动修复）。
+private final class RoamingBucketGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<[Song], Never>?
+
+    init(_ continuation: CheckedContinuation<[Song], Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ songs: [Song]) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: songs)
+    }
+}
+
 struct DiscoverView: View {
     @EnvironmentObject private var theme: ThemeStore
     @EnvironmentObject private var auth: AuthStore
@@ -40,6 +59,7 @@ struct DiscoverView: View {
     @State private var recommendationActionLoading: String?
     /// 聚合漫游自己的加载态：不被其它卡片的 loading 挡住点不动（2026-12-20 用户反馈）。
     @State private var aggregateRoamingLoading = false
+    @State private var aggregateRoamingGeneration = 0
     /// 首页大卡各平台封面（预载各平台推荐歌的封面，不再纯色，2026-12-20 用户反馈）。
     @State private var platformCardCovers: [String: [URL]] = [:]
     @State private var platformCardCoversLoaded = false
@@ -1841,7 +1861,8 @@ struct DiscoverView: View {
             .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
         .buttonStyle(GlassPressButtonStyle(scale: 0.98))
-        .disabled(aggregateRoamingLoading)
+        // 不用 .disabled 锁死：加载中再点也要有提示，免得看着像点不动
+        // （2026-12-20 build36 用户反馈聚合漫游还是点不动）。
     }
 
     /// 波点漫游：登录了用私人漫游，没登录/拉不到就用波点首页推荐兜底，
@@ -1859,12 +1880,12 @@ struct DiscoverView: View {
         var keywords = (try? await AdditionalCatalogSearchAPI.hotKeywords(for: .kuwo)) ?? []
         if keywords.isEmpty { keywords = ["热门", "抖音热歌", "新歌"] }
         // 三个关键词并行搜，不再串行等（串行最慢能拖 30 秒，聚合像点不动）。
-        let picked = Array(keywords.shuffled().prefix(3))
+        let picked = Array(keywords.shuffled().prefix(2))
         var songs: [Song] = []
         await withTaskGroup(of: [Song].self) { group in
             for keyword in picked {
                 group.addTask {
-                    (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: keyword, limit: 15)) ?? []
+                    (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: keyword, limit: 10)) ?? []
                 }
             }
             for await found in group { songs.append(contentsOf: found) }
@@ -1872,27 +1893,23 @@ struct DiscoverView: View {
         return Array(songs.shuffled().prefix(30))
     }
 
-    /// 单个平台取歌加超时：慢的平台超时跳过，不拖住整条聚合漫游
-    /// （2026-12-20 用户反馈「聚合漫游点不动」：此前等六个平台全回来才播，
-    /// 酷我串行搜索+汽水长超时，最慢能等几十秒，看着像没反应）。
-    private func roamingBucket(timeoutSeconds: Double = 6,
+    /// 单个平台取歌加超时：慢的平台超时跳过，不拖住整条聚合漫游。
+    /// 不用 withTaskGroup 等取消——有的平台请求不响应取消，task group
+    /// 会一直等它结束，超时等于没超时，整条卡住、按钮像点不动
+    /// （2026-12-20 build36 用户反馈）。改竞速：谁先到用谁，
+    /// 超时直接返回空，慢请求在后台自己结束、不阻塞播放。
+    private func roamingBucket(timeoutSeconds: Double = 5,
                                _ work: @escaping () async -> [Song]) async -> [Song] {
-        await withTaskGroup(of: [Song]?.self) { group in
-            group.addTask { await work() }
-            group.addTask {
+        await withCheckedContinuation { continuation in
+            let gate = RoamingBucketGate(continuation)
+            Task {
+                let songs = await work()
+                gate.resume(songs)
+            }
+            Task {
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                return nil
+                gate.resume([])
             }
-            for await result in group {
-                if let result {
-                    group.cancelAll()
-                    return result
-                }
-                // 超时先到：不等慢平台了
-                group.cancelAll()
-                return []
-            }
-            return []
         }
     }
 
@@ -1958,18 +1975,27 @@ struct DiscoverView: View {
         let qishuiLoggedIn = qishuiAPI.isLoggedIn
         let bodianLoggedIn = bodianAPI.isLoggedIn
         aggregateRoamingLoading = true
+        aggregateRoamingGeneration += 1
+        let generation = aggregateRoamingGeneration
         BeansHaptics.tap()
         ToastCenter.shared.show("正在开启聚合漫游…")
+        // 看门狗：万一哪一步卡住，12 秒后自动解锁，按钮不会一直点不动。
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            if aggregateRoamingGeneration == generation {
+                aggregateRoamingLoading = false
+            }
+        }
         Task { @MainActor in
             defer { aggregateRoamingLoading = false }
             async let neteaseSongs = roamingBucket {
-                neteaseLoggedIn ? ((try? await NetEaseAPI.shared.personalFM(limit: 30)) ?? []) : []
+                neteaseLoggedIn ? ((try? await NetEaseAPI.shared.personalFM(limit: 9)) ?? []) : []
             }
             async let qqSongs = roamingBucket {
-                qqLoggedIn ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 30)) ?? []) : []
+                qqLoggedIn ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 20)) ?? []) : []
             }
             async let kugouSongs = roamingBucket {
-                kugouLoggedIn ? ((try? await KugouMusicAPI.shared.personalFM(limit: 30)) ?? []) : []
+                kugouLoggedIn ? ((try? await KugouMusicAPI.shared.personalFM(limit: 9)) ?? []) : []
             }
             async let qishuiSongs = roamingBucket {
                 qishuiLoggedIn ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []

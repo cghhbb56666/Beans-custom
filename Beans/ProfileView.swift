@@ -2046,6 +2046,7 @@ struct SettingsView: View {
     @State private var pendingRestore: [String: Any]?
     @State private var showRestoreConfirm = false
     @State private var showSourceManager = false
+    @State private var showPlatformPlugins = false
     @State private var showEqualizer = false
     @State private var backupExpanded = false
     @State private var backupIncludeAccounts = false
@@ -2460,6 +2461,10 @@ struct SettingsView: View {
             ThirdPartySourceManagerSheet()
                 .environmentObject(theme)
         }
+        .sheet(isPresented: $showPlatformPlugins) {
+            PlatformPluginSheet()
+                .environmentObject(theme)
+        }
         .sheet(isPresented: $showAccountHub) {
             AccountHubSheet()
                 .environmentObject(auth)
@@ -2872,12 +2877,13 @@ struct SettingsView: View {
 
     /// 插件入口（2026-12-20 用户反馈「插件入口没看到」）：此前导入藏在
     /// 「音源与音质」展开里太深，现与账号登录并排放在「我的」页显眼处。
-    /// 打开的是音源插件导入/管理（文件/URL/粘贴，LX JS/JSON）；Coda 平台
-    /// 插件运行时为下一大批（酷我先行、再 Apple Music，不加 Spotify）。
+    /// 打开平台插件页（仿 Coda 截图：已安装 + 文件/网址/插件源安装），
+    /// 不是音源插件；音源插件在平台插件页底部单独入口。Coda 平台插件
+    /// 运行时为下一大批（酷我先行、再 Apple Music，不加 Spotify）。
     private var pluginSection: some View {
         Button {
             BeansHaptics.tap()
-            showSourceManager = true
+            showPlatformPlugins = true
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "puzzlepiece.extension.fill")
@@ -2888,7 +2894,7 @@ struct SettingsView: View {
                     Text(beansLocalized("插件", "Plugins"))
                         .font(BeansFont.appFont(15, .semibold))
                         .foregroundStyle(Color.beansLabel)
-                    Text("导入 / 管理音源插件 · 已导入 \(customSourceCount) 个")
+                    Text("平台插件 · 已安装 / 文件 / 网址 / 插件源")
                         .font(BeansFont.appFont(11))
                         .foregroundStyle(Color.beansComment)
                 }
