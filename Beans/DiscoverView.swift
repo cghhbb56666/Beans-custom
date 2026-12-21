@@ -121,6 +121,11 @@ struct DiscoverView: View {
     /// 聚合漫游自己的加载态：不被其它卡片的 loading 挡住点不动（2026-12-20 用户反馈）。
     @State private var aggregateRoamingLoading = false
     @State private var aggregateRoamingGeneration = 0
+    /// 聚合漫游设置页（仿 Coda，2026-12-21 用户截图要求）：
+    /// 点横条进页选参与平台与推荐来源，不再点开直接混播。
+    @State private var showAggregateRoaming = false
+    @State private var aggregateRoamingDisabledIDs: Set<String> = []
+    @State private var aggregateRoamingSourceByID: [String: String] = [:]
     /// 首页大卡各平台封面（预载各平台推荐歌的封面，不再纯色，2026-12-20 用户反馈）。
     @State private var platformCardCovers: [String: [URL]] = [:]
     /// 已拉过封面的插件平台签名：新装平台（如咪咕）后签名变化，
@@ -253,6 +258,12 @@ struct DiscoverView: View {
         _qqTopLists = State(initialValue: snapshot?.qqTopLists ?? [])
         _kugouTopLists = State(initialValue: snapshot?.kugouTopLists ?? [])
         _loading = State(initialValue: snapshot == nil || snapshot?.isEmpty == true)
+        _aggregateRoamingDisabledIDs = State(initialValue: Set(
+            UserDefaults.standard.stringArray(
+                forKey: "beans.aggregateRoaming.disabledIDs") ?? []))
+        _aggregateRoamingSourceByID = State(initialValue:
+            UserDefaults.standard.dictionary(
+                forKey: "beans.aggregateRoaming.sourceByID") as? [String: String] ?? [:])
     }
 
     var body: some View {
@@ -402,6 +413,9 @@ struct DiscoverView: View {
                     )
                 )
                     .onDisappear { SectionOrderStore.save(SectionOrderStore.homeKey, homeOrder) }
+            }
+            .sheet(isPresented: $showAggregateRoaming) {
+                aggregateRoamingSheet
             }
             .sheet(isPresented: $showProfile) {
                 ProfileView(forceHomeBackdrop: true)
@@ -2244,7 +2258,7 @@ struct DiscoverView: View {
             loadingKey: nil,
             emphasized: true
         ) {
-            startAggregateRoaming()
+            showAggregateRoaming = true
         }
     }
 
@@ -2252,7 +2266,7 @@ struct DiscoverView: View {
     /// 左边粉紫圆标、标题+融合平台、右边播放钮，整条点开直接混播。
     private var aggregateRoamingBar: some View {
         Button {
-            startAggregateRoaming()
+            showAggregateRoaming = true
         } label: {
             HStack(spacing: 14) {
                 ZStack {
@@ -2267,11 +2281,11 @@ struct DiscoverView: View {
                 .frame(width: 52, height: 52)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(aggregateRoamingLoading ? "正在开启聚合漫游…" : "跨平台聚合漫游")
+                    Text("跨平台聚合漫游")
                         .font(BeansFont.appFont(17, .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(aggregateRoamingLoading ? "正在拉各平台的歌，最多等 3 秒…" : "融合 网易云 + QQ + 酷狗 + 汽水 + 波点 + 酷我")
+                    Text("融合各平台私人 FM、每日推荐与猜你喜欢")
                         .font(BeansFont.appFont(13, .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -2310,9 +2324,260 @@ struct DiscoverView: View {
         // 两个都触发也只开启一次。加载中再点也有提示，不用 .disabled 锁死
         // （2026-12-20 用户反馈点下去连「正在开启」提示都没有）。
         .simultaneousGesture(
-            TapGesture().onEnded { startAggregateRoaming() }
+            TapGesture().onEnded { showAggregateRoaming = true }
         )
-        .accessibilityLabel("跨平台聚合漫游，点开直接播放")
+        .accessibilityLabel("跨平台聚合漫游，点开选平台和推荐来源")
+    }
+
+    // MARK: - 聚合漫游设置页（仿 Coda，2026-12-21 用户截图要求）
+
+    /// 参与聚合漫游的平台：已安装并启用的插件平台，按首页卡片
+    /// 同一份顺序排；插件还没加载完时为空，开始时走旧兜底。
+    private var aggregateRoamingPlatforms: [PluginPlatformRegistry.Platform] {
+        let order = homeCardPlatformIDs
+        return pluginRegistry.platforms
+            .filter(\.enabled)
+            .sorted {
+                (order.firstIndex(of: $0.id) ?? Int.max)
+                    < (order.firstIndex(of: $1.id) ?? Int.max)
+            }
+    }
+
+    private func aggregateRoamingLoggedIn(
+        _ platform: PluginPlatformRegistry.Platform
+    ) -> Bool {
+        switch platform.id {
+        case "netease": return auth.isLoggedIn || platform.hasPluginSession
+        case "qq": return QQMusicAuth.shared.isLoggedIn || platform.hasPluginSession
+        case "kugou": return KugouMusicAuth.shared.isLoggedIn || platform.hasPluginSession
+        case "qishui": return qishuiAPI.isLoggedIn || platform.hasPluginSession
+        case "bodian": return bodianAPI.isLoggedIn || platform.hasPluginSession
+        default: return platform.hasPluginSession
+        }
+    }
+
+    private func aggregateRoamingSourceTitle(_ platformID: String) -> String {
+        aggregateRoamingSourceByID[platformID] == "daily"
+            ? "每日推荐" : "智能漫游（推荐）"
+    }
+
+    private func saveAggregateRoamingSettings() {
+        UserDefaults.standard.set(
+            Array(aggregateRoamingDisabledIDs),
+            forKey: "beans.aggregateRoaming.disabledIDs")
+        UserDefaults.standard.set(
+            aggregateRoamingSourceByID,
+            forKey: "beans.aggregateRoaming.sourceByID")
+    }
+
+    private var aggregateRoamingSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("把所有已启用音乐平台的私人 FM、每日推荐与猜你喜欢自动去重混合，一键开启全平台随机电台。")
+                            .font(BeansFont.appFont(15))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 12) {
+                            Button {
+                                startAggregateRoaming(append: false)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if aggregateRoamingLoading {
+                                        ProgressView().tint(.white)
+                                    } else {
+                                        Image(systemName: "play.fill")
+                                    }
+                                    Text(aggregateRoamingLoading
+                                         ? "正在开启…" : "立即开始聚合漫游")
+                                        .font(BeansFont.appFont(16, .bold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                }
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 15)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(Color(red: 0.92, green: 0.27, blue: 0.30)))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(aggregateRoamingLoading)
+
+                            Button {
+                                startAggregateRoaming(append: true)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "plus.circle")
+                                    Text("续播一批")
+                                        .font(BeansFont.appFont(16, .bold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 15)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(Color(uiColor: .tertiarySystemFill)))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(aggregateRoamingLoading)
+                        }
+                    }
+                    .padding(16)
+                    .background(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(Color(uiColor: .secondarySystemGroupedBackground)))
+
+                    Text("参与漫游的平台与模式")
+                        .font(BeansFont.appFont(20, .bold))
+                        .foregroundStyle(.secondary)
+
+                    if aggregateRoamingPlatforms.isEmpty {
+                        Text("还没有安装平台插件：到「我的 → 插件 → 插件源」安装并登录后，这里会出现对应平台。")
+                            .font(BeansFont.appFont(14))
+                            .foregroundStyle(.secondary)
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                    .fill(Color(uiColor: .secondarySystemGroupedBackground)))
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(aggregateRoamingPlatforms.enumerated()),
+                                    id: \.element.id) { index, platform in
+                                aggregateRoamingRow(platform)
+                                if index < aggregateRoamingPlatforms.count - 1 {
+                                    Divider().padding(.leading, 16)
+                                }
+                            }
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(Color(uiColor: .secondarySystemGroupedBackground)))
+                    }
+                }
+                .padding(16)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("跨平台聚合漫游")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { showAggregateRoaming = false }
+                        .foregroundStyle(Color(red: 0.92, green: 0.27, blue: 0.30))
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+    }
+
+    private func aggregateRoamingRow(
+        _ platform: PluginPlatformRegistry.Platform
+    ) -> some View {
+        let loggedIn = aggregateRoamingLoggedIn(platform)
+        return HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(platform.name)
+                        .font(BeansFont.appFont(17, .bold))
+                    Text(loggedIn ? "已登录" : "未登录")
+                        .font(BeansFont.appFont(13))
+                        .foregroundStyle(loggedIn ? Color.green : Color.secondary)
+                }
+                Text("推荐来源")
+                    .font(BeansFont.appFont(15))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 10) {
+                Toggle("", isOn: Binding(
+                    get: { !aggregateRoamingDisabledIDs.contains(platform.id) },
+                    set: { enabled in
+                        if enabled {
+                            aggregateRoamingDisabledIDs.remove(platform.id)
+                        } else {
+                            aggregateRoamingDisabledIDs.insert(platform.id)
+                        }
+                        saveAggregateRoamingSettings()
+                    }
+                ))
+                .labelsHidden()
+                .tint(Color(red: 0.92, green: 0.27, blue: 0.30))
+                Menu {
+                    Button {
+                        aggregateRoamingSourceByID[platform.id] = "smart"
+                        saveAggregateRoamingSettings()
+                    } label: {
+                        if aggregateRoamingSourceByID[platform.id] != "daily" {
+                            Label("智能漫游（推荐）", systemImage: "checkmark")
+                        } else {
+                            Text("智能漫游（推荐）")
+                        }
+                    }
+                    Button {
+                        aggregateRoamingSourceByID[platform.id] = "daily"
+                        saveAggregateRoamingSettings()
+                    } label: {
+                        if aggregateRoamingSourceByID[platform.id] == "daily" {
+                            Label("每日推荐", systemImage: "checkmark")
+                        } else {
+                            Text("每日推荐")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(aggregateRoamingSourceTitle(platform.id))
+                            .font(BeansFont.appFont(16))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(red: 0.92, green: 0.27, blue: 0.30))
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+    }
+
+    /// 单个平台按所选推荐来源取歌：智能漫游走私人 FM/猜你喜欢/
+    /// 推荐流，每日推荐走各平台每日；原生没登录时用插件通道兜底。
+    /// 音质走各平台原有取流逻辑，不降音质。
+    private func aggregateRoamingSongs(platformID: String,
+                                       daily: Bool) async -> [Song] {
+        switch platformID {
+        case "netease" where auth.isLoggedIn:
+            return daily
+                ? ((try? await NetEaseAPI.shared.dailyRecommend()) ?? [])
+                : ((try? await NetEaseAPI.shared.personalFM(limit: 9)) ?? [])
+        case "qq" where QQMusicAuth.shared.isLoggedIn:
+            return (try? await QQMusicAPI.shared.recommendSongs(
+                limit: daily ? 30 : 20)) ?? []
+        case "kugou" where KugouMusicAuth.shared.isLoggedIn:
+            return daily
+                ? await loadKugouDailySongs(limit: 30)
+                : ((try? await KugouMusicAPI.shared.personalFM(limit: 9)) ?? [])
+        case "qishui" where qishuiAPI.isLoggedIn:
+            return daily
+                ? ((try? await qishuiAPI.dailySongs(limit: 30)) ?? [])
+                : ((try? await qishuiAPI.feedSongs(
+                    scene: .defaultRecommendation)) ?? [])
+        case "bodian":
+            return daily
+                ? ((try? await bodianAPI.dailySongs(limit: 30)) ?? [])
+                : await bodianRoamingSongs(loggedIn: bodianAPI.isLoggedIn)
+        case "kuwo":
+            return await kuwoRoamingSongs()
+        case "bilibili":
+            let songs = (try? await BilibiliAPI.shared
+                .recommendedSongs(limit: 30)) ?? []
+            return songs.shuffled()
+        default:
+            return daily
+                ? await pluginRegistry.dailySongs(platformID: platformID)
+                : await pluginRegistry.roamingSongs(platformID: platformID)
+        }
     }
 
     /// 波点漫游：登录了用私人漫游，没登录/拉不到就用波点首页推荐兜底，
@@ -2472,48 +2737,37 @@ struct DiscoverView: View {
             level: .info)
     }
 
-    /// 跨平台聚合漫游：并行拉已登录各平台的私人漫游/猜你喜欢/汽水推荐，
-    /// 每平台 6 秒超时跳过，按平台轮流交错、歌名+歌手去重，凑满 60 首直接播放。
-    /// 点下立刻给提示；音质走各平台原有取流逻辑，不降音质。
-    private func startAggregateRoaming() {
-        // 点下立刻震动+提示+记日志，先于任何守卫，用户能确认点到了
-        // （2026-12-20 用户反馈点下去连「正在开启」提示都没有）。
+    /// 跨平台聚合漫游（仿 Coda 设置页，2026-12-21）：只拉设置页里
+    /// 打开的平台，各按所选推荐来源（智能漫游/每日推荐）并行取歌，
+    /// 每平台 6 秒超时跳过，按平台轮流交错、歌名+歌手去重，凑满
+    /// 60 首。append=false 立即开始（替换队列并关页），true 续播
+    /// 一批（追加到当前队列后面，不打断正在播的歌）。
+    private func startAggregateRoaming(append: Bool) {
         BeansHaptics.tap()
-        BeansLogger.shared.log("聚合漫游横条被点击 loading=\(aggregateRoamingLoading)", level: .info)
-        guard !aggregateRoamingLoading else {
-            ToastCenter.shared.show("聚合漫游正在开启…", duration: 4)
+        guard !aggregateRoamingLoading else { return }
+        var platformIDs = aggregateRoamingPlatforms
+            .map(\.id)
+            .filter { !aggregateRoamingDisabledIDs.contains($0) }
+        if aggregateRoamingPlatforms.isEmpty {
+            // 插件还没加载完：按旧行为拉核心平台，避免点下去没歌。
+            platformIDs = ["netease", "qq", "kugou", "qishui", "bodian", "kuwo"]
+        }
+        guard !platformIDs.isEmpty else {
+            ToastCenter.shared.show("请至少打开一个平台")
             return
         }
-        // build51：聚合漫游只拉已安装并启用的平台插件，没装的平台
-        // 不再白等超时、也不混进歌单。插件还没加载完（集合为空）时
-        // 按旧行为全拉，避免点下去没歌。
-        let installedIDs = PluginPlatformRegistry.installedEnabledIDs
-        func pluginInstalled(_ id: String) -> Bool {
-            installedIDs.isEmpty || installedIDs.contains(id)
-        }
-        let neteaseLoggedIn = auth.isLoggedIn && pluginInstalled("netease")
-        let qqLoggedIn = QQMusicAuth.shared.isLoggedIn && pluginInstalled("qq")
-        let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn && pluginInstalled("kugou")
-        let qishuiLoggedIn = qishuiAPI.isLoggedIn && pluginInstalled("qishui")
-        let bodianLoggedIn = bodianAPI.isLoggedIn
-        let bodianInstalled = pluginInstalled("bodian")
-        let kuwoInstalled = pluginInstalled("kuwo")
+        let sourceByID = aggregateRoamingSourceByID
         aggregateRoamingLoading = true
         aggregateRoamingGeneration += 1
         let generation = aggregateRoamingGeneration
-        BeansHaptics.tap()
-        // 提示留够时间盖住等待（旧版 2.2 秒就消失、要等 5 秒，
-        // 用户看着像点不动，2026-12-20 build37 反馈）。
-        ToastCenter.shared.show("正在开启聚合漫游…", duration: 5)
-        // 看门狗：万一哪一步卡住，8 秒后自动解锁，按钮不会一直点不动。
+        ToastCenter.shared.show(
+            append ? "正在续播一批…" : "正在开启聚合漫游…", duration: 5)
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
             if aggregateRoamingGeneration == generation {
                 aggregateRoamingLoading = false
             }
         }
-        // 首页已加载的歌先记下：各平台都拉不到时用它兜底播放，
-        // 不让点下去毫无结果。
         let fallbackSongs = homeShelves.flatMap(\.songs) + dailySongs
         Task { @MainActor in
             defer {
@@ -2521,34 +2775,27 @@ struct DiscoverView: View {
                     aggregateRoamingLoading = false
                 }
             }
-            // 每平台最多等 3 秒（并行），慢的跳过，不拖住整条。
-            async let neteaseSongs = roamingBucket(timeoutSeconds: 3) {
-                neteaseLoggedIn ? ((try? await NetEaseAPI.shared.personalFM(limit: 9)) ?? []) : []
+            var fetched: [String: [Song]] = [:]
+            await withTaskGroup(of: (String, [Song]).self) { group in
+                for platformID in platformIDs {
+                    group.addTask { @MainActor in
+                        let songs = await self.roamingBucket(timeoutSeconds: 6) {
+                            await self.aggregateRoamingSongs(
+                                platformID: platformID,
+                                daily: sourceByID[platformID] == "daily")
+                        }
+                        return (platformID, songs)
+                    }
+                }
+                for await (platformID, songs) in group {
+                    fetched[platformID] = songs
+                }
             }
-            async let qqSongs = roamingBucket(timeoutSeconds: 3) {
-                qqLoggedIn ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 20)) ?? []) : []
-            }
-            async let kugouSongs = roamingBucket(timeoutSeconds: 3) {
-                kugouLoggedIn ? ((try? await KugouMusicAPI.shared.personalFM(limit: 9)) ?? []) : []
-            }
-            async let qishuiSongs = roamingBucket(timeoutSeconds: 3) {
-                qishuiLoggedIn ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
-            }
-            async let bodianSongs = roamingBucket(timeoutSeconds: 3) {
-                bodianInstalled ? await bodianRoamingSongs(loggedIn: bodianLoggedIn) : []
-            }
-            async let kuwoSongs = roamingBucket(timeoutSeconds: 3) {
-                kuwoInstalled ? await kuwoRoamingSongs() : []
-            }
-            let named: [(String, [Song])] = [
-                ("网易云", await neteaseSongs), ("QQ", await qqSongs),
-                ("酷狗", await kugouSongs), ("汽水", await qishuiSongs),
-                ("波点", await bodianSongs), ("酷我", await kuwoSongs),
-            ]
             BeansLogger.shared.log(
-                "聚合漫游各平台返回：\(named.map { "\($0.0)\($0.1.count)首" }.joined(separator: "/")) 登录 网易\(neteaseLoggedIn)/QQ\(qqLoggedIn)/酷狗\(kugouLoggedIn)/汽水\(qishuiLoggedIn)/波点\(bodianLoggedIn) 已装插件=\(installedIDs.sorted().joined(separator: ","))",
+                "聚合漫游各平台返回：\(platformIDs.map { "\($0)\(fetched[$0]?.count ?? 0)首" }.joined(separator: "/")) append=\(append)",
                 level: .info)
-            let buckets = named.map(\.1).filter { !$0.isEmpty }
+            let buckets = platformIDs.compactMap { fetched[$0] }
+                .filter { !$0.isEmpty }
             var seen = Set<String>()
             var mixed: [Song] = []
             let maxCount = buckets.map(\.count).max() ?? 0
@@ -2563,15 +2810,24 @@ struct DiscoverView: View {
                 }
             }
             if !mixed.isEmpty {
-                player.play(songs: mixed, startAt: 0)
-                // 不再弹「已开启聚合漫游」弹窗（2026-12-20 用户要求去掉）。
-            } else if !fallbackSongs.isEmpty {
+                if append, !player.queue.isEmpty {
+                    player.append(songs: mixed)
+                    ToastCenter.shared.show("已续播一批 \(mixed.count) 首", duration: 4)
+                } else {
+                    player.play(songs: mixed, startAt: 0)
+                    showAggregateRoaming = false
+                }
+            } else if !append, !fallbackSongs.isEmpty {
                 var fallbackSeen = Set<String>()
-                let fallback = fallbackSongs.filter { fallbackSeen.insert($0.identityKey).inserted }
+                let fallback = fallbackSongs.filter {
+                    fallbackSeen.insert($0.identityKey).inserted
+                }
                 player.play(songs: Array(fallback.shuffled().prefix(60)), startAt: 0)
+                showAggregateRoaming = false
                 ToastCenter.shared.show("聚合漫游各平台没返回，先播首页推荐", duration: 5)
             } else {
-                ToastCenter.shared.show("聚合漫游没拉到歌，确认各平台已登录再点一次", duration: 5)
+                ToastCenter.shared.show(
+                    "聚合漫游没拉到歌，确认各平台已登录再点一次", duration: 5)
             }
         }
     }
