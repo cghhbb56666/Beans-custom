@@ -483,7 +483,11 @@ struct ReferencePlaybackView: View {
                     showQueue.toggle()
                 }
             },
-            onComments: onComments
+            onComments: onComments,
+            favoriteMark: favoriteMark,
+            downloadUnlocked: downloadFeatureUnlocked,
+            onFavorite: onFavorite,
+            onDownload: onDownload
         )
     }
 
@@ -871,6 +875,10 @@ struct AppleMusicPlaybackControls: View {
     let onLyrics: () -> Void
     let onQueue: () -> Void
     let onComments: () -> Void
+    var favoriteMark: FavoriteMark = .none
+    var downloadUnlocked: Bool = false
+    var onFavorite: () -> Void = {}
+    var onDownload: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 15) {
@@ -926,10 +934,18 @@ struct AppleMusicPlaybackControls: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-                HStack(spacing: 44) {
+                HStack(spacing: 14) {
+                    favoriteButton
                     actionButton(icon: lyricsActive && !queueActive ? "quote.bubble.fill" : "quote.bubble", active: lyricsActive && !queueActive, action: onLyrics)
+                        .accessibilityLabel("歌词")
                     actionButton(icon: "text.bubble", action: onComments)
+                        .accessibilityLabel("评论")
+                    if downloadUnlocked {
+                        actionButton(icon: "arrow.down.circle", action: onDownload)
+                            .accessibilityLabel("下载歌曲")
+                    }
                     actionButton(icon: "list.bullet", active: queueActive, action: onQueue)
+                        .accessibilityLabel("播放队列")
                 }
                 .frame(maxWidth: 500)
                 .modifier(AppleMusicLayoutTransform(entry: layout.actions))
@@ -953,11 +969,29 @@ struct AppleMusicPlaybackControls: View {
             Image(systemName: icon)
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(active ? accent : primary.opacity(0.78))
-                .frame(width: 58, height: 58)
+                .frame(width: 52, height: 52)
                 .background { BeansGlass(shape: Circle(), forceLiquid: true) }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var favoriteButton: some View {
+        Button {
+            BeansHaptics.tap()
+            onFavorite()
+        } label: {
+            FavoriteHeartView(
+                mark: favoriteMark,
+                size: 18,
+                inactiveColor: primary.opacity(0.78)
+            )
+            .frame(width: 52, height: 52)
+            .background { BeansGlass(shape: Circle(), forceLiquid: true) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("收藏")
     }
 
 }

@@ -1740,7 +1740,14 @@ struct PlayerView: View {
                     showAppleMusicQueue.toggle()
                 }
             },
-            onComments: { showComments = true }
+            onComments: { showComments = true },
+            favoriteMark: favoriteMark(for: song),
+            downloadUnlocked: downloadFeatureUnlocked,
+            onFavorite: {
+                guard let song else { return }
+                toggleLocalFavorite(song)
+            },
+            onDownload: { showDownloadPicker = true }
         )
     }
 
