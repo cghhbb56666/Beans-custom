@@ -73,7 +73,7 @@ struct PlaybackQualityBadge: View {
         .accessibilityLabel(beansLocalized("当前音质 \(player.currentQualityLabel)，点按切换音质", "Current quality \(player.currentQualityLabel), tap to change"))
         .sheet(isPresented: $showQualityPicker) {
             PlaybackQualityPickerSheet()
-                .presentationDetents([.height(340)])
+                .presentationDetents([.height(450)])
                 .presentationDragIndicator(.visible)
         }
     }
@@ -90,8 +90,35 @@ private struct PlaybackQualityPickerSheet: View {
     @AppStorage(NetworkAudioQuality.wifiThirdPartyKey) private var wifiThirdPartyQualityRaw = ThirdPartyAudioQuality.flac.rawValue
     @AppStorage(NetworkAudioQuality.cellularThirdPartyKey) private var cellularThirdPartyQualityRaw = ThirdPartyAudioQuality.kb320.rawValue
 
+    /// Soda 式统一五档：一列名字+格式，点一档官方与第三方一起设，
+    /// 不再分两排横滑胶囊（选中的常被挤出屏幕外）。
+    private struct QualityTier: Identifiable {
+        let label: String
+        let official: BeansAudioQuality
+        let thirdParty: ThirdPartyAudioQuality
+        var id: String { official.rawValue }
+    }
+
+    private var tiers: [QualityTier] {
+        [
+            QualityTier(label: beansLocalized("标准 · 128k", "Standard · 128k"), official: .standard, thirdParty: .kb128),
+            QualityTier(label: beansLocalized("高音质 · 320k", "High · 320k"), official: .exhigh, thirdParty: .kb320),
+            QualityTier(label: beansLocalized("无损 · FLAC 无损", "Lossless · FLAC"), official: .lossless, thirdParty: .flac),
+            QualityTier(label: beansLocalized("Hi-Res · FLAC 24bit", "Hi-Res · FLAC 24bit"), official: .hires, thirdParty: .flac24bit),
+            QualityTier(label: beansLocalized("母带 · 超清母带", "Master · Studio Master"), official: .master, thirdParty: .master),
+        ]
+    }
+
+    private func isSelected(_ tier: QualityTier) -> Bool {
+        // 旧的「更高」档归到高音质行显示打勾，点选后升级为极高/320k。
+        if tier.official == .exhigh, NetworkAudioQuality.officialPreferred == .higher {
+            return true
+        }
+        return NetworkAudioQuality.officialPreferred == tier.official
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(beansLocalized("播放音质", "Playback Quality"))
                     .font(BeansFont.appFont(17, .bold))
@@ -107,29 +134,20 @@ private struct PlaybackQualityPickerSheet: View {
                 .buttonStyle(.plain)
             }
 
-            qualityGroup(title: beansLocalized("官方音质", "Official")) {
-                ForEach(BeansAudioQuality.allCases) { quality in
-                    qualityPill(
-                        label: quality == .higher ? beansLocalized("高品质", "High") : quality.displayName,
-                        selected: NetworkAudioQuality.officialPreferred == quality
-                    ) {
-                        setOfficialQuality(quality)
+            VStack(spacing: 0) {
+                ForEach(Array(tiers.enumerated()), id: \.element.id) { index, tier in
+                    qualityRow(tier)
+                    if index < tiers.count - 1 {
+                        Divider().padding(.leading, 44)
                     }
                 }
             }
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
 
-            qualityGroup(title: beansLocalized("第三方音源音质", "Third-party")) {
-                ForEach(ThirdPartyAudioQuality.allCases) { quality in
-                    qualityPill(
-                        label: quality.displayName,
-                        selected: NetworkAudioQuality.thirdPartyPreferred == quality
-                    ) {
-                        setThirdPartyQuality(quality)
-                    }
-                }
-            }
-
-            Text(beansLocalized("切换后下一首生效；不可用时自动降级。", "Applies from the next song; downgrades automatically when unavailable."))
+            Text(beansLocalized("切换后下一首生效；这首实际播的音质看播放页徽标，不可用时自动降级。", "Applies from the next song; the badge shows the actual quality, downgrading automatically when unavailable."))
                 .font(BeansFont.appFont(11))
                 .foregroundStyle(Color.beansComment)
 
@@ -139,46 +157,31 @@ private struct PlaybackQualityPickerSheet: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func qualityGroup<Content: View>(
-        title: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title)
-                .font(BeansFont.appFont(13, .semibold))
-                .foregroundStyle(Color.beansLabel)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    content()
-                }
-                .padding(.vertical, 1)
-            }
-        }
-    }
-
-    private func qualityPill(label: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button {
+    private func qualityRow(_ tier: QualityTier) -> some View {
+        let selected = isSelected(tier)
+        return Button {
             BeansHaptics.select()
-            action()
+            setOfficialQuality(tier.official)
+            setThirdPartyQuality(tier.thirdParty)
         } label: {
-            HStack(spacing: 4) {
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                }
-                Text(label)
-                    .font(BeansFont.appFont(12, .semibold))
+            HStack(spacing: 12) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Color.beansAmber)
+                    .opacity(selected ? 1 : 0)
+                    .frame(width: 20)
+                Text(tier.label)
+                    .font(BeansFont.appFont(16, selected ? .semibold : .regular))
+                    .foregroundStyle(Color.beansLabel)
                     .lineLimit(1)
+                Spacer()
             }
-            .foregroundStyle(selected ? Color.black.opacity(0.82) : Color.beansLabel)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 8)
-            .background(
-                Capsule().fill(selected ? Color.beansAmber : Color.primary.opacity(0.07))
-            )
-            .contentShape(Capsule())
+            .padding(.horizontal, 16)
+            .frame(height: 54)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var connectionAware: Bool {
