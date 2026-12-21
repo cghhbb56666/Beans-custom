@@ -369,6 +369,25 @@ final class QishuiMusicAPI: ObservableObject {
             .filter { seen.insert($0.qishuiID ?? "").inserted }
     }
 
+    /// 汽水每日：feed 一次只回约 6 首（2026-12-21 用户反馈
+    /// 每日推荐只有 6 首），带 requestCount 连拉几轮去重补到
+    /// 30 首；某轮没有新歌就停，不空转。
+    func dailySongs(scene: QishuiScene = .defaultRecommendation,
+                    limit: Int = 30) async throws -> [Song] {
+        var songs: [Song] = []
+        var seen = Set<String>()
+        for requestCount in 1...8 where songs.count < limit {
+            let batch = try await feedSongs(
+                scene: scene, requestCount: requestCount)
+            let fresh = batch.filter {
+                seen.insert($0.qishuiID ?? $0.identityKey).inserted
+            }
+            if fresh.isEmpty { break }
+            songs.append(contentsOf: fresh)
+        }
+        return Array(songs.prefix(limit))
+    }
+
     static func trackEntity(_ resource: [String: Any]) -> [String: Any]? {
         let entity = resource["entity"] as? [String: Any] ?? resource
         return (entity["track_wrapper"] as? [String: Any])?["track"] as? [String: Any] ?? entity["track"] as? [String: Any]

@@ -1251,12 +1251,14 @@ struct CoverImage: View {
     }
 
     /// 按显示尺寸缩小解码：首页大卡/货架封面原图动辄上千像素，
-    /// 整张解码再缩到卡片大小，滑动时掉帧（2026-12-20 用户反馈
-    /// 卡片滑动好卡）。3 倍屏尺寸足够清晰，分档取整减少缓存份数。
+    /// 整张解码再缩到卡片大小，滑动时掉帧（2026-12-20/21 用户
+    /// 反馈卡片滑动不流畅）。按实际显示宽（size*aspectRatio）
+    /// 的 2 倍解码：248pt 大卡此前按高 330*3 解到 1024px，
+    /// 现在 512px，滑动时解码和合成都轻一半，清晰度仍够。
     private var coverMaxPixelSize: Int {
-        let points = size * max(aspectRatio, 1) * 3
+        let points = size * max(aspectRatio, 0.1) * 2
         let bucket = Int((points / 64).rounded(.up)) * 64
-        return min(max(bucket, 96), 1280)
+        return min(max(bucket, 96), 1024)
     }
 
     private var placeholderIcon: some View {

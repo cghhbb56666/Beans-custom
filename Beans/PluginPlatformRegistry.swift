@@ -478,7 +478,12 @@ final class PluginPlatformRegistry: ObservableObject {
         for byte in (platformID + rawID + title).utf8 {
             hash = ((hash << 5) &+ hash) &+ Int(byte)
         }
-        let numericID = Int(rawID).flatMap { $0 > 0 ? $0 : nil }
+        // Apple Music 等无原生来源的平台 id 也是纯数字，但那不是
+        // 网易云 id：此前照单全收成正数 id + .netease，播放时拿
+        // Apple 的 id 去网易云取流必然失败（2026-12-21 用户反馈
+        // Apple Music 不能正常播放）。只有原生认得的平台才用原
+        // 数字 id，其余一律负数占位，走跨平台同名匹配。
+        let numericID = source == nil ? nil : Int(rawID).flatMap { $0 > 0 ? $0 : nil }
         let song = Song(
             id: numericID ?? (-abs(hash % 2_000_000_000) - 1),
             name: title, artists: artists, album: album,
@@ -486,6 +491,8 @@ final class PluginPlatformRegistry: ObservableObject {
             source: source ?? .netease,
             qqMid: platformID == "qq" ? rawID : nil,
             kugouHash: platformID == "kugou" ? (item["hash"]?.string ?? rawID) : nil,
+            miguCopyrightId: platformID == "migu"
+                ? (item["copyrightId"]?.string ?? (rawID.isEmpty ? nil : rawID)) : nil,
             qishuiID: platformID == "qishui" ? rawID : nil,
             bilibiliID: platformID == "bilibili" ? rawID : nil,
             bodianID: platformID == "bodian" ? rawID : nil
@@ -497,6 +504,13 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 插件取流（playback.audio@1.getAudioSource，最高档优先）。
     /// 插件拿不到时返回 nil，播放器再走原有兜底匹配。
     func pluginPlaybackURL(for song: Song) async -> URL? {
+        // Apple Music 是 DRM，插件给的至多是试听片段，播出来
+        // 也不正常（2026-12-21 用户反馈）。直接返回 nil，让
+        // 播放器跨平台匹配同名整首歌播（build42/44 的路子，
+        // build48 插件优先取流把它盖掉了）。
+        if Self.pluginSongItems[song.identityKey]?.platformID == "applemusic" {
+            return nil
+        }
         guard let entry = Self.pluginSongItems[song.identityKey],
               let platform = platform(id: entry.platformID), platform.enabled,
               registration(for: platform)?.has("playback.audio@1", "getAudioSource") == true,
@@ -559,6 +573,54 @@ final class PluginPlatformRegistry: ObservableObject {
                 keyword: "热门", limit: 30)) ?? []
         }
         return []
+    }
+
+    /// 插件平台每日推荐：和漫游必须不是一回事（2026-12-21 用户
+    /// 反馈咪咕每日和漫游点了是一个效果——此前两张卡都调
+    /// roamingSongs 直接播放）。漫游=推荐流点开直放；每日=
+    /// 当天固定的一组歌，进列表页自己挑。取数顺序：栏目里带
+    /// 「每日/日推」的先用；其次按日期轮换栏目歌单；再其次用
+    /// 漫游之外的栏目歌曲；咪咕原生按星期轮换关键词补齐。
+    func dailySongs(platformID: String) async -> [Song] {
+        await ensureReady()
+        let shelves = await homeShelves(onlyPlatformID: platformID)
+        let daySeed = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 0
+        func dedup(_ songs: [Song]) -> [Song] {
+            var seen = Set<String>()
+            return songs.filter { seen.insert($0.identityKey).inserted }
+        }
+        for shelf in shelves
+        where shelf.title.contains("每日") || shelf.title.contains("日推")
+            || shelf.title.lowercased().contains("daily") {
+            if !shelf.songs.isEmpty { return dedup(shelf.songs) }
+            for playlist in shelf.playlists {
+                let songs = await pluginPlaylistSongs(playlist)
+                if !songs.isEmpty { return dedup(songs) }
+            }
+        }
+        let playlists = shelves.flatMap(\.playlists)
+        if !playlists.isEmpty {
+            // 按日期轮换歌单：同一天点开是同一组，明天换一组。
+            for offset in 0..<min(playlists.count, 4) {
+                let songs = await pluginPlaylistSongs(
+                    playlists[(daySeed + offset) % playlists.count])
+                if songs.count >= 10 { return dedup(songs) }
+                if !songs.isEmpty, offset == min(playlists.count, 4) - 1 {
+                    return dedup(songs)
+                }
+            }
+        }
+        let shelfSongs = dedup(shelves.flatMap(\.songs))
+        if shelfSongs.count >= 10 { return shelfSongs }
+        if platformID == "migu" {
+            let keywords = ["新歌", "热歌", "流行", "经典", "民谣", "摇滚", "情歌"]
+            let keyword = keywords[daySeed % keywords.count]
+            let songs = (try? await AdditionalCatalogSearchAPI.searchMigu(
+                keyword: keyword, limit: 30)) ?? []
+            if !songs.isEmpty { return dedup(songs) }
+        }
+        if !shelfSongs.isEmpty { return shelfSongs }
+        return await recommendedSongs(platformID: platformID)
     }
 
     // MARK: - 插件首页栏目（coda.home@1，同 Coda 首页货架）

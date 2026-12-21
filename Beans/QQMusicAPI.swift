@@ -1503,40 +1503,53 @@ final class QQMusicAPI {
     /// and supports paging, unlike the five-track radio response.
     private func personalizedRadarSongs(limit: Int, cookie: String) async throws -> [Song] {
         let targetLimit = max(1, limit)
+        // 三页并行拉（2026-12-21 用户反馈 QQ 每日点开卡半天：
+        // 此前逐页串行、每页超时 12 秒，最多等六轮）。页数按
+        // 目标量估，一页约 10 首；单页超时压到 6 秒，慢页不拖
+        // 整组，先回来的先拼。
+        let pageCount = max(1, min(4, Int(ceil(Double(targetLimit) / 10.0)) + 1))
+        let uin = QQMusicAuth.shared.uin
+        var pages: [Int: [Song]] = [:]
+        var firstError: Error?
+        await withTaskGroup(of: (Int, [Song], Error?).self) { group in
+            for page in 1...pageCount {
+                group.addTask { [self] in
+                    let payload: [String: Any] = [
+                        "comm": ["ct": 24, "cv": 0, "uin": uin],
+                        "recommend": [
+                            "module": "music.recommend.TrackRelationServer",
+                            "method": "GetRadarSong",
+                            "param": [
+                                "Page": page,
+                                "ReqType": 0,
+                                "FavSongs": [],
+                                "EntranceSongs": [],
+                            ],
+                        ],
+                    ]
+                    do {
+                        let json = try await musicu(payload, cookie: cookie, timeout: 6)
+                        return (page, parseRadarRecommendedSongs(
+                            nestedArray(json, path: ["recommend", "data", "VecSongs"]),
+                            limit: targetLimit), nil)
+                    } catch {
+                        return (page, [], error)
+                    }
+                }
+            }
+            for await (page, songs, error) in group {
+                if !songs.isEmpty { pages[page] = songs }
+                if firstError == nil { firstError = error }
+            }
+        }
         var songs: [Song] = []
         var seen = Set<String>()
-        let maximumPages = max(3, Int(ceil(Double(targetLimit) / 10.0)) + 3)
-
-        for page in 1...maximumPages where songs.count < targetLimit {
-            let payload: [String: Any] = [
-                "comm": ["ct": 24, "cv": 0, "uin": QQMusicAuth.shared.uin],
-                "recommend": [
-                    "module": "music.recommend.TrackRelationServer",
-                    "method": "GetRadarSong",
-                    "param": [
-                        "Page": page,
-                        "ReqType": 0,
-                        "FavSongs": [],
-                        "EntranceSongs": [],
-                    ],
-                ],
-            ]
-            let json: [String: Any]
-            do {
-                json = try await musicu(payload, cookie: cookie, timeout: 12)
-            } catch {
-                if songs.isEmpty { throw error }
-                break
+        for page in 1...pageCount {
+            for song in pages[page] ?? [] where seen.insert(song.identityKey).inserted {
+                songs.append(song)
             }
-            let pageSongs = parseRadarRecommendedSongs(
-                nestedArray(json, path: ["recommend", "data", "VecSongs"]),
-                limit: targetLimit - songs.count
-            )
-            let additions = pageSongs.filter { seen.insert($0.identityKey).inserted }
-            guard !additions.isEmpty else { continue }
-            songs.append(contentsOf: additions)
         }
-
+        if songs.isEmpty, let firstError { throw firstError }
         return Array(songs.prefix(targetLimit))
     }
 

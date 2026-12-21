@@ -1386,7 +1386,7 @@ struct DiscoverView: View {
                     emphasized: true,
                     large: true,
                     platform: short
-                ) { startPluginRoaming(platformID) }
+                ) { openPluginDaily(platformID) }
             }
         }
     }
@@ -1445,6 +1445,27 @@ struct DiscoverView: View {
                 ToastCenter.shared.show("\(name)暂时没有推荐，确认插件页已登录")
             } else {
                 player.play(songs: songs, startAt: 0)
+            }
+        }
+    }
+
+    /// 插件平台每日：进列表页（播放全部/随机在页里），和漫游
+    /// 点开直放区分开；取数走 dailySongs，不再和漫游同一组歌
+    /// （2026-12-21 用户反馈咪咕每日和漫游是一个效果）。
+    private func openPluginDaily(_ platformID: String) {
+        let key = "pluginDaily-\(platformID)"
+        guard recommendationActionLoading == nil else { return }
+        recommendationActionLoading = key
+        Task { @MainActor in
+            defer { recommendationActionLoading = nil }
+            let songs = await pluginRegistry.dailySongs(platformID: platformID)
+            if songs.isEmpty {
+                let name = pluginRegistry.platform(id: platformID)?.name ?? platformID
+                ToastCenter.shared.show("\(name)每日暂时没有内容，确认插件页已登录")
+            } else {
+                let short = pluginRegistry.platform(id: platformID)?.shortName ?? platformID
+                openRoute(DiscoverRoute.pluginPlaylistSongs(
+                    songs, platformID == "applemusic" ? "Apple 每日" : "\(short)每日推荐"))
             }
         }
     }
@@ -2139,7 +2160,9 @@ struct DiscoverView: View {
             }
             .frame(width: cardWidth, height: cardHeight)
             .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
-            .shadow(color: Color.black.opacity(large ? 0.08 : (isNativeClean ? 0.06 : 0.12)), radius: large ? 6 : 16, x: 0, y: large ? 3 : 8)
+            // 大卡不加阴影：横滑一排大卡逐张算阴影是掉帧大户，
+            // 封面本身已有层次（2026-12-21 卡片滑动不流畅）。
+            .shadow(color: Color.black.opacity(large ? 0 : (isNativeClean ? 0.06 : 0.12)), radius: large ? 0 : 16, x: 0, y: large ? 0 : 8)
             .contentShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
         }
         .buttonStyle(GlassPressButtonStyle(scale: 0.95))
@@ -2722,7 +2745,8 @@ struct DiscoverView: View {
                 }
                 let scene = scenes.first { $0.title == QishuiScene.defaultRecommendation.title }
                     ?? QishuiScene.defaultRecommendation
-                let songs = try await qishuiAPI.feedSongs(scene: scene)
+                // feed 一次约 6 首，连拉补到 30 首（用户反馈太少）。
+                let songs = try await qishuiAPI.dailySongs(scene: scene, limit: 30)
                 if songs.isEmpty {
                     ToastCenter.shared.show("汽水每日推荐暂时没有内容")
                 } else {
@@ -3891,7 +3915,12 @@ struct DailySongsSheet: View {
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: beansLocalized("搜索每日推荐", "Search daily recommendations"))
             .beansDetailProfileToolbar()
             .task {
-                await refreshDailySongs()
+                // 点卡时已经拉过歌了，进页不要再拉一遍：QQ 每日
+                // 因此慢一倍，汽水还会把补齐的 30 首刷回 6 首
+                // （2026-12-21 用户反馈）。下拉才刷新。
+                if displayedSongs.isEmpty {
+                    await refreshDailySongs()
+                }
             }
             .sheet(isPresented: $showBatchDownload) {
                 BatchDownloadSheet(songs: filteredSongs, title: "下载每日推荐")
@@ -3994,7 +4023,7 @@ struct DailySongsSheet: View {
                     refreshed = try await KugouMusicAPI.shared.searchSongs(keyword: "热门歌曲", limit: 30)
                 }
             case .qishui:
-                refreshed = try await QishuiMusicAPI.shared.feedSongs(scene: .defaultRecommendation)
+                refreshed = try await QishuiMusicAPI.shared.dailySongs(limit: 30)
             case .bilibili:
                 refreshed = try await BilibiliAPI.shared.recommendedSongs(limit: 30)
             case .bodian:

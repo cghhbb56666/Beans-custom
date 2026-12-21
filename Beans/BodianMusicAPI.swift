@@ -340,7 +340,19 @@ final class BodianMusicAPI: ObservableObject {
     /// module returns one fixed batch, so `limit` only trims it.
     func dailySongs(limit: Int = 30) async throws -> [Song] {
         let data = try await data("service/home/module", [("moduleId", "3")])
-        return Array(songs(from: data["musicList"] as? [[String: Any]] ?? []).prefix(max(limit, 0)))
+        var result = songs(from: data["musicList"] as? [[String: Any]] ?? [])
+        // 模块一次只回约 15 首（2026-12-21 用户反馈波点只有
+        // 15 首）：不够就用心动收藏相似推荐（type 10）补齐去重。
+        if result.count < limit {
+            let modules = await homeModules()
+            var seen = Set(result.map(\.identityKey))
+            for song in modules.similar + modules.encounter
+            where seen.insert(song.identityKey).inserted {
+                result.append(song)
+                if result.count >= limit { break }
+            }
+        }
+        return Array(result.prefix(max(limit, 0)))
     }
 
     /// 偶遇心动单曲（同 Coda 波点首页模块 type 3）：先从 home/index 找
