@@ -1027,7 +1027,7 @@ final class QishuiMusicAPI: ObservableObject {
         }
     }
 
-    static func string(_ value: Any?) -> String {
+    nonisolated static func string(_ value: Any?) -> String {
         value as? String ?? (value as? NSNumber)?.stringValue ?? ""
     }
 
@@ -1040,18 +1040,77 @@ final class QishuiMusicAPI: ObservableObject {
         return Int(value)
     }
 
-    static func imageURL(_ value: Any?) -> String {
-        if let text = value as? String { return text }
-        guard let object = value as? [String: Any] else { return (value as? [String])?.first ?? "" }
-        let uri = string(object["uri"])
-        let template = string(object["template_prefix"])
-        if !uri.isEmpty, !template.isEmpty, !uri.contains("://") {
-            return "https://p3-luna.douyinpic.com/img/\(uri)~\(template)-resize:960:960.png"
+    /// 汽水封面地址补全（2026-12-21 用户反馈首页汽水卡片灰底加载不出来）：
+    /// 接口给的常是 uri + urls 基址、或不带模板后缀的完整路径，
+    /// 直接拿去请求图片会失败。照原版 Beans 的拼法补
+    /// ~<template>-crop-center:720:720.jpg；只有基址没有 uri 的
+    /// 返回空，让卡片走渐变底，不再拿坏地址占位成灰卡。
+    nonisolated static func imageURL(_ value: Any?) -> String {
+        if let text = value as? String {
+            return normalizedImageURL(text)
         }
-        if let urls = object["urls"] as? [String], let first = urls.first(where: { !$0.isEmpty }) {
-            return uri.isEmpty || first.contains(uri) || !first.hasSuffix("/") ? first : first + uri
+        if let list = value as? [Any] {
+            for item in list {
+                let resolved = imageURL(item)
+                if !resolved.isEmpty { return resolved }
+            }
+            return ""
         }
-        return string(object["url"] ?? object["uri"])
+        guard let object = value as? [String: Any] else { return "" }
+        let uri = string(object["uri"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if uri.contains("://") || uri.hasPrefix("//") {
+            return normalizedImageURL(uri)
+        }
+        if !uri.isEmpty {
+            let template = string(object["template_prefix"])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffix = uri.contains("~tplv-")
+                ? ""
+                : "~\(template.isEmpty ? "tplv-b829550vbb" : template)-crop-center:720:720.jpg"
+            let bases = (object["urls"] as? [Any] ?? object["url_list"] as? [Any] ?? [])
+                .compactMap { $0 as? String }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for base in bases {
+                let normalizedBase = base.hasPrefix("//") ? "https:\(base)" : base
+                if normalizedBase.contains(uri) {
+                    return normalizedImageURL(normalizedBase)
+                }
+                if normalizedBase.hasSuffix("/") {
+                    return normalizedBase + uri + suffix
+                }
+            }
+            return "https://p3-luna.douyinpic.com/img/\(uri)\(suffix)"
+        }
+        for key in ["url", "url_cover", "cover_url", "urls", "url_list"] {
+            let resolved = imageURL(object[key])
+            if !resolved.isEmpty { return resolved }
+        }
+        return ""
+    }
+
+    nonisolated private static func normalizedImageURL(_ text: String) -> String {
+        var candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.hasPrefix("//") { candidate = "https:\(candidate)" }
+        guard candidate.hasPrefix("http://") || candidate.hasPrefix("https://") else {
+            return ""
+        }
+        // 只有基址（…/img/）没有图片路径：不是可用封面。
+        if candidate.hasSuffix("/img/") || candidate.hasSuffix("/") && candidate.contains("douyinpic.com") {
+            return ""
+        }
+        if candidate.contains("douyinpic.com"), candidate.contains("/img/"),
+           !candidate.contains("~tplv-") {
+            // 查询串前插入模板后缀
+            if let queryIndex = candidate.firstIndex(of: "?") {
+                candidate.insert(
+                    contentsOf: "~tplv-b829550vbb-crop-center:720:720.jpg",
+                    at: queryIndex)
+            } else {
+                candidate += "~tplv-b829550vbb-crop-center:720:720.jpg"
+            }
+        }
+        return candidate
     }
 
     private static func mediaURL(_ address: String) -> URL? {

@@ -127,6 +127,9 @@ struct DiscoverView: View {
     /// 封面要重拉，不能只在首次进首页拉一次（2026-12-21 用户反馈
     /// 新安装的咪咕卡片没有图片）。
     @State private var platformCardCoversSignature = ""
+    /// 上次拉封面时间：某平台首拉为空（如汽水）时隔一会儿回首页要重试，
+    /// 不能被签名守卫永久挡住（2026-12-21 汽水卡片加载不出来）。
+    @State private var platformCardCoversLastAttempt = Date.distantPast
     @State private var qishuiScenes: [QishuiScene] = []
     @State private var showQishuiLogin = false
     @ObservedObject private var qishuiAPI = QishuiMusicAPI.shared
@@ -2054,8 +2057,16 @@ struct DiscoverView: View {
         let cardRadius: CGFloat = large ? 22 : 10
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
+                // 渐变底常驻：封面加载中/失败时露渐变，不再灰底
+                // （2026-12-21 汽水卡片加载不出来反馈）。
+                RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+                    .fill(LinearGradient(
+                        colors: translucent
+                            ? [Color.white.opacity(0.16), Color.white.opacity(0.07)]
+                            : gradient,
+                        startPoint: .topLeading, endPoint: .bottomTrailing))
                 if let coverURL {
-                    CoverImage(url: coverURL, size: cardHeight, aspectRatio: cardWidth / cardHeight, cornerRadius: 6)
+                    CoverImage(url: coverURL, size: cardHeight, aspectRatio: cardWidth / cardHeight, cornerRadius: 6, transparentPlaceholder: true)
                         .frame(width: cardWidth, height: cardHeight)
                         .overlay {
                             LinearGradient(
@@ -2339,8 +2350,17 @@ struct DiscoverView: View {
     private func loadPlatformCardCovers() async {
         await pluginRegistry.ensureReady()
         let signature = homeShelvesTaskID
-        guard signature != platformCardCoversSignature else { return }
+        if signature == platformCardCoversSignature {
+            // 签名没变但还有平台没封面：隔 45 秒允许重试一次，
+            // 避免首拉失败后卡片一直没图；已有封面的不重拉。
+            let missingCover = ["网易云", "QQ音乐", "酷狗", "汽水", "波点"]
+                .contains { platformCardCovers[$0]?.isEmpty ?? true }
+            guard missingCover,
+                  Date().timeIntervalSince(platformCardCoversLastAttempt) > 45
+            else { return }
+        }
         platformCardCoversSignature = signature
+        platformCardCoversLastAttempt = Date()
         let neteaseLoggedIn = auth.isLoggedIn
         let qqLoggedIn = QQMusicAuth.shared.isLoggedIn
         let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn
@@ -2374,10 +2394,17 @@ struct DiscoverView: View {
         async let migu = roamingBucket {
             (try? await AdditionalCatalogSearchAPI.searchMigu(keyword: "热门", limit: 10)) ?? []
         }
+        // 中文名与插件 id 双键存：大卡按中文名取，插件补拉按 id 判断，
+        // 两边对不上时汽水等平台封面永远上不了卡（2026-12-21）。
         let fetched: [(String, [Song])] = [
-            ("网易云", await netease), ("QQ音乐", await qq), ("酷狗", await kugou),
-            ("汽水", await qishui), ("波点", await bodian), ("酷我", await kuwo),
-            ("哔哩哔哩", await bilibili), ("Apple Music", await apple),
+            ("网易云", await netease), ("netease", await netease),
+            ("QQ音乐", await qq), ("qq", await qq),
+            ("酷狗", await kugou), ("kugou", await kugou),
+            ("汽水", await qishui), ("qishui", await qishui),
+            ("波点", await bodian), ("bodian", await bodian),
+            ("酷我", await kuwo), ("kuwo", await kuwo),
+            ("哔哩哔哩", await bilibili), ("bilibili", await bilibili),
+            ("Apple Music", await apple),
             ("applemusic", await apple), ("migu", await migu),
             ("咪咕", await migu), ("咪咕音乐", await migu),
         ]
@@ -2404,6 +2431,17 @@ struct DiscoverView: View {
             if !urls.isEmpty {
                 covers[platform.id] = urls
                 platformCardCovers[platform.id] = urls
+                // 同步到大卡实际取的中文键（汽水插件登录、原生没登录时
+                // 只存 id 的话卡片还是没图）。
+                let cardKey = [
+                    "netease": "网易云", "qq": "QQ音乐", "kugou": "酷狗",
+                    "qishui": "汽水", "bodian": "波点", "kuwo": "酷我",
+                    "bilibili": "哔哩哔哩", "migu": "咪咕",
+                ][platform.id] ?? platform.shortName
+                if platformCardCovers[cardKey]?.isEmpty ?? true {
+                    covers[cardKey] = urls
+                    platformCardCovers[cardKey] = urls
+                }
             }
         }
         BeansLogger.shared.log(

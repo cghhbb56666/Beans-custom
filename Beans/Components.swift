@@ -1169,6 +1169,9 @@ struct CoverImage: View {
     /// 封面未加载时的提示文字（播放器大封面用：等待开始播放）；nil 显示中性图标
     var emptyHint: String? = nil
     var playsCoverVideoAudio = false
+    /// 首页大卡用：封面加载中/失败时透明，露出卡片自己的渐变底，
+    /// 不再整张灰底+波形图标（2026-12-21 汽水卡片反馈）。
+    var transparentPlaceholder = false
 
     @StateObject private var imageLoader = BeansCoverImageLoader()
     @ObservedObject private var customCovers = CustomSongCoverStore.shared
@@ -1187,7 +1190,7 @@ struct CoverImage: View {
         let cachedImage = imageLoader.image(for: resolvedURL, maxPixelSize: coverMaxPixelSize)
             ?? BeansCoverImageStore.memoryImage(for: resolvedURL, maxPixelSize: coverMaxPixelSize)
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(Color.beansGlassFill)
+            .fill(transparentPlaceholder ? Color.clear : Color.beansGlassFill)
             .frame(width: size * max(aspectRatio, 0.1), height: size)
             .overlay {
                 Group {
@@ -1204,7 +1207,13 @@ struct CoverImage: View {
                                 transaction.animation = nil
                             }
                     } else if url == nil || imageLoader.didFail {
-                        placeholderIcon
+                        if transparentPlaceholder {
+                            Color.clear
+                        } else {
+                            placeholderIcon
+                        }
+                    } else if transparentPlaceholder {
+                        Color.clear
                     } else {
                         // Cover placeholders must stay visually stable while a
                         // cached/network image is decoded. The animated white

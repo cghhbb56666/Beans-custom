@@ -427,8 +427,13 @@ final class PluginPlatformRegistry: ObservableObject {
             .filter { !$0.isEmpty }
             .joined(separator: " / ")
         let album = item["album"]?["name"]?.string ?? item["album"]?.string ?? ""
-        let cover = (item["coverUrl"]?.string ?? item["coverURL"]?.string)
-            .flatMap(URL.init(string:))
+        // 汽水插件封面常缺模板后缀，直接请求会失败成灰卡，
+        // 走原生汽水的地址补全（2026-12-21）。
+        let coverText = item["coverUrl"]?.string ?? item["coverURL"]?.string
+        let cover = (platformID == "qishui"
+            ? coverText.map { QishuiMusicAPI.imageURL($0) }
+            : coverText)
+            .flatMap { $0.isEmpty ? nil : URL(string: $0) }
         let duration = (item["durationMs"]?.double ?? 0) / 1000
         let rawID = item["id"]?.string ?? ""
         let source = SongSource(rawValue: platformID)
@@ -586,9 +591,16 @@ final class PluginPlatformRegistry: ObservableObject {
                             guard !title.isEmpty else { return nil }
                             return PluginHomePlaylist(
                                 platformID: platform.id, title: title,
-                                coverURL: (item["coverUrl"]?.string
-                                           ?? item["coverURL"]?.string)
-                                    .flatMap(URL.init(string:)),
+                                coverURL: {
+                                    let text = item["coverUrl"]?.string
+                                        ?? item["coverURL"]?.string
+                                    let resolved = platform.id == "qishui"
+                                        ? text.map { QishuiMusicAPI.imageURL($0) }
+                                        : text
+                                    return resolved.flatMap {
+                                        $0.isEmpty ? nil : URL(string: $0)
+                                    }
+                                }(),
                                 trackCount: item["trackCount"]?.int ?? 0,
                                 item: item)
                         }
