@@ -73,7 +73,12 @@ struct PlatformPluginSheet: View {
                             showURLInstall = true
                         }
                         divider
-                        installRow(icon: "shippingbox", title: "插件源", chevron: true) {
+                        installRow(icon: "shippingbox",
+                                   title: registry.pluginUpdateCount > 0
+                                       ? "插件源（\(registry.pluginUpdateCount) 个可更新）"
+                                       : "插件源",
+                                   chevron: true,
+                                   badgeCount: registry.pluginUpdateCount) {
                             showSource = true
                         }
                     }
@@ -269,6 +274,7 @@ struct PlatformPluginSheet: View {
     }
 
     private func installRow(icon: String, title: String, chevron: Bool = false,
+                            badgeCount: Int = 0,
                             action: @escaping () -> Void) -> some View {
         Button {
             BeansHaptics.tap()
@@ -282,6 +288,11 @@ struct PlatformPluginSheet: View {
                 Text(title)
                     .font(BeansFont.appFont(16, .medium))
                     .foregroundStyle(Color.beansLabel)
+                if badgeCount > 0 {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 8, height: 8)
+                }
                 Spacer()
                 if chevron {
                     Image(systemName: "chevron.right")

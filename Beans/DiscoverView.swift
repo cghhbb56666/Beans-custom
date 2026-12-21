@@ -2461,11 +2461,20 @@ struct DiscoverView: View {
             ToastCenter.shared.show("聚合漫游正在开启…", duration: 4)
             return
         }
-        let neteaseLoggedIn = auth.isLoggedIn
-        let qqLoggedIn = QQMusicAuth.shared.isLoggedIn
-        let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn
-        let qishuiLoggedIn = qishuiAPI.isLoggedIn
+        // build51：聚合漫游只拉已安装并启用的平台插件，没装的平台
+        // 不再白等超时、也不混进歌单。插件还没加载完（集合为空）时
+        // 按旧行为全拉，避免点下去没歌。
+        let installedIDs = PluginPlatformRegistry.installedEnabledIDs
+        func pluginInstalled(_ id: String) -> Bool {
+            installedIDs.isEmpty || installedIDs.contains(id)
+        }
+        let neteaseLoggedIn = auth.isLoggedIn && pluginInstalled("netease")
+        let qqLoggedIn = QQMusicAuth.shared.isLoggedIn && pluginInstalled("qq")
+        let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn && pluginInstalled("kugou")
+        let qishuiLoggedIn = qishuiAPI.isLoggedIn && pluginInstalled("qishui")
         let bodianLoggedIn = bodianAPI.isLoggedIn
+        let bodianInstalled = pluginInstalled("bodian")
+        let kuwoInstalled = pluginInstalled("kuwo")
         aggregateRoamingLoading = true
         aggregateRoamingGeneration += 1
         let generation = aggregateRoamingGeneration
@@ -2503,10 +2512,10 @@ struct DiscoverView: View {
                 qishuiLoggedIn ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
             }
             async let bodianSongs = roamingBucket(timeoutSeconds: 3) {
-                await bodianRoamingSongs(loggedIn: bodianLoggedIn)
+                bodianInstalled ? await bodianRoamingSongs(loggedIn: bodianLoggedIn) : []
             }
             async let kuwoSongs = roamingBucket(timeoutSeconds: 3) {
-                await kuwoRoamingSongs()
+                kuwoInstalled ? await kuwoRoamingSongs() : []
             }
             let named: [(String, [Song])] = [
                 ("网易云", await neteaseSongs), ("QQ", await qqSongs),
@@ -2514,7 +2523,7 @@ struct DiscoverView: View {
                 ("波点", await bodianSongs), ("酷我", await kuwoSongs),
             ]
             BeansLogger.shared.log(
-                "聚合漫游各平台返回：\(named.map { "\($0.0)\($0.1.count)首" }.joined(separator: "/")) 登录 网易\(neteaseLoggedIn)/QQ\(qqLoggedIn)/酷狗\(kugouLoggedIn)/汽水\(qishuiLoggedIn)/波点\(bodianLoggedIn)",
+                "聚合漫游各平台返回：\(named.map { "\($0.0)\($0.1.count)首" }.joined(separator: "/")) 登录 网易\(neteaseLoggedIn)/QQ\(qqLoggedIn)/酷狗\(kugouLoggedIn)/汽水\(qishuiLoggedIn)/波点\(bodianLoggedIn) 已装插件=\(installedIDs.sorted().joined(separator: ","))",
                 level: .info)
             let buckets = named.map(\.1).filter { !$0.isEmpty }
             var seen = Set<String>()

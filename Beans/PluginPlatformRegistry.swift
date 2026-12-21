@@ -41,6 +41,10 @@ final class PluginPlatformRegistry: ObservableObject {
     @Published private(set) var platforms: [Platform] = []
     nonisolated(unsafe) static var installedEnabledIDs: Set<String> = []
     @Published private(set) var loaded = false
+    /// build51：插件源里有更高版本的已装插件个数，>0 时
+    /// 「我的 → 插件」入口与插件页「插件源」行亮红点。
+    @Published private(set) var pluginUpdateCount = 0
+    private var updateCheckTask: Task<Void, Never>?
 
     private var runtimes: [String: PluginRuntime] = [:]
     private var manifests: [String: PluginManifest] = [:]
@@ -90,6 +94,39 @@ final class PluginPlatformRegistry: ObservableObject {
         }
         rebuildPlatforms()
         await restoreSessions()
+        checkPluginUpdates()
+    }
+
+    /// build51：后台拉一次插件源，数已装插件里源版本更高的个数，
+    /// 给入口红点用。拉不到就保持原数，不弹任何提示。
+    /// 同一时间只跑一个检查，重复调用直接忽略。
+    func checkPluginUpdates() {
+        guard updateCheckTask == nil else { return }
+        let installedVersions = Dictionary(
+            uniqueKeysWithValues: manifests.values.map { ($0.id, $0.version) })
+        guard !installedVersions.isEmpty else {
+            pluginUpdateCount = 0
+            return
+        }
+        let sourceText = UserDefaults.standard.string(forKey: "beans.platformPluginSourceURL")
+            ?? "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
+        guard let url = URL(string: sourceText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme?.hasPrefix("http") == true else { return }
+        updateCheckTask = Task { @MainActor [weak self] in
+            defer { self?.updateCheckTask = nil }
+            guard let entries = try? await PlatformPluginStore.fetchSourceEntries(from: url)
+            else { return }
+            var count = 0
+            for entry in entries {
+                guard let installed = installedVersions[entry.id],
+                      let current = SemanticVersion(installed),
+                      let latest = SemanticVersion(entry.version),
+                      latest > current else { continue }
+                count += 1
+            }
+            self?.pluginUpdateCount = count
+            BeansLogger.shared.log("插件更新检查：\(count) 个可更新", level: .info)
+        }
     }
 
     /// 旧版导入只存文件；新版首次加载把它们正式安装（解包+校验+启动），

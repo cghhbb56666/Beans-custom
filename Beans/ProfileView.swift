@@ -1615,6 +1615,7 @@ struct SettingsView: View {
     @AppStorage(NetworkAudioQuality.wifiThirdPartyKey) private var wifiThirdPartyAudioQualityRaw = ThirdPartyAudioQuality.flac.rawValue
     @AppStorage(NetworkAudioQuality.cellularThirdPartyKey) private var cellularThirdPartyAudioQualityRaw = ThirdPartyAudioQuality.kb320.rawValue
     @ObservedObject private var platformPrefs = PlatformPreferenceStore.shared
+    @ObservedObject private var pluginRegistry = PluginPlatformRegistry.shared
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var kugouAuth = KugouMusicAuth.shared
 
@@ -2100,6 +2101,9 @@ struct SettingsView: View {
         }
         .onAppear {
             homeRenderingPaused = true
+            // build51：进设置就后台查一次插件更新，红点及时亮。
+            pluginRegistry.loadIfNeeded()
+            pluginRegistry.checkPluginUpdates()
         }
         .onDisappear {
             homeRenderingPaused = false
@@ -2180,7 +2184,7 @@ struct SettingsView: View {
         settingsMatches("动态壁纸 Fractal Clouds Ink Smoke Liquid Chrome Neuro Noise Simplex Noise Metaballs Water Star Nest Dot Orbit Dots Grain Gradient 分形云层 墨水扩散 液态金属 神经噪声 单纯形噪声 融合球 水面 星云 圆点 点阵 颗粒渐变")
     }
     private var showPlatformSettings: Bool { settingsMatches("平台 显示 网易云 QQ 酷狗") }
-    private var showAudioSettings: Bool { settingsMatches("音源 音质 网络 Wi-Fi 蜂窝 导入") }
+    private var showAudioSettings: Bool { settingsMatches("音源 音质 网络 Wi-Fi 蜂窝 导入 解析 线路 检测") }
     private var showPlaybackSettings: Bool { settingsMatches("播放 触感 锁屏 灵动岛 收藏") }
     private var showEqualizerSettings: Bool { settingsMatches("均衡器 音效") }
     private var showBackupSettings: Bool { settingsMatches("备份 恢复 导出 导入 缓存") }
@@ -2210,6 +2214,8 @@ struct SettingsView: View {
         if showAudioSettings || showPlaybackSettings || showEqualizerSettings {
             SettingsCatalogGroup {
                 if showAudioSettings { audioQualitySection }
+                if showAudioSettings { catalogDivider }
+                if showAudioSettings { ParserServiceSection() }
                 if showAudioSettings && (showPlaybackSettings || showEqualizerSettings) { catalogDivider }
                 if showPlaybackSettings { playbackSection }
                 if showPlaybackSettings && showEqualizerSettings { catalogDivider }
@@ -2429,12 +2435,23 @@ struct SettingsView: View {
                     .foregroundStyle(Color.beansAmber)
                     .frame(width: 30)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(beansLocalized("插件", "Plugins"))
-                        .font(BeansFont.appFont(15, .semibold))
-                        .foregroundStyle(Color.beansLabel)
-                    Text("点平台登录 · 已安装 / 文件 / 网址 / 插件源")
+                    HStack(spacing: 6) {
+                        Text(beansLocalized("插件", "Plugins"))
+                            .font(BeansFont.appFont(15, .semibold))
+                            .foregroundStyle(Color.beansLabel)
+                        // build51：插件源有新版时亮红点，不用点进去才知道。
+                        if pluginRegistry.pluginUpdateCount > 0 {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 8, height: 8)
+                        }
+                    }
+                    Text(pluginRegistry.pluginUpdateCount > 0
+                         ? "\(pluginRegistry.pluginUpdateCount) 个插件可更新 · 点进去到插件源更新"
+                         : "点平台登录 · 已安装 / 文件 / 网址 / 插件源")
                         .font(BeansFont.appFont(11))
-                        .foregroundStyle(Color.beansComment)
+                        .foregroundStyle(pluginRegistry.pluginUpdateCount > 0
+                                         ? Color.red : Color.beansComment)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")

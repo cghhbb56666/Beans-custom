@@ -192,6 +192,9 @@ final class PlayerManager: NSObject, ObservableObject {
     /// 记录 QQ 官方 vkey 已经尝试过的 BR，官方地址实际打不开时继续换档位。
     private var attemptedQQOfficialBRsBySong: [String: Set<String>] = [:]
     @Published private(set) var activeQQOfficialBR: String?
+    /// build51：当前实际播放来源（平台名 / 第三方解析），与音质一起
+    /// 显示在播放页徽标上，不再只显示设置里的音质。
+    @Published private(set) var activePlaybackSourceLabel: String?
     private var bilibiliPlaybackAlternatives: [URL] = []
     private var bilibiliRetryScheduled = false
     /// KVO 与 AVPlayerItemFailedToPlayToEndTime 可能同时报告同一次失败。
@@ -310,25 +313,46 @@ final class PlayerManager: NSObject, ObservableObject {
     }
 
     /// 播放页音质徽标文案：优先显示实际播放流的音质
-    /// （第三方解析结果 / QQ 官方实际档位），未知时回退到当前设置音质。
+    /// （第三方解析结果 / QQ 官方实际档位），未知时回退到当前设置音质；
+    /// build51 起后面带实际来源，如「母带 · QQ音乐」「无损 · 第三方解析」。
     var currentQualityLabel: String {
-        if let quality = activeThirdPartyQuality {
-            return Self.qualityBadgeLabel(quality)
-        }
-        if let br = activeQQOfficialBR {
+        let quality: String
+        if let active = activeThirdPartyQuality {
+            quality = Self.qualityBadgeLabel(active)
+        } else if let br = activeQQOfficialBR {
             switch br {
-            case "RS01": return "Hi-Res"
-            case "F000": return beansLocalized("无损", "Lossless")
-            case "M800": return beansLocalized("高品质", "High")
-            default: return beansLocalized("标准", "Standard")
+            // RS01 是 QQ 母带档，此前误标 Hi-Res（build51 更正）。
+            case "RS01": quality = beansLocalized("母带", "Master")
+            case "F000": quality = beansLocalized("无损", "Lossless")
+            case "M800": quality = beansLocalized("高品质", "High")
+            default: quality = beansLocalized("标准", "Standard")
+            }
+        } else if PlaybackSourcePreference.current == .thirdParty {
+            quality = Self.qualityBadgeLabel(NetworkAudioQuality.thirdPartyPreferred)
+        } else {
+            switch NetworkAudioQuality.officialPreferred {
+            case .higher: quality = beansLocalized("高品质", "High")
+            case let preferred: quality = preferred.displayName
             }
         }
-        if PlaybackSourcePreference.current == .thirdParty {
-            return Self.qualityBadgeLabel(NetworkAudioQuality.thirdPartyPreferred)
+        if let source = activePlaybackSourceLabel, !source.isEmpty {
+            return "\(quality) · \(source)"
         }
-        switch NetworkAudioQuality.officialPreferred {
-        case .higher: return beansLocalized("高品质", "High")
-        case let quality: return quality.displayName
+        return quality
+    }
+
+    /// 歌曲来源的显示名（播放页徽标用）。
+    static func playbackSourceName(for source: SongSource) -> String {
+        switch source {
+        case .netease: return "网易云"
+        case .qq: return "QQ音乐"
+        case .kugou: return "酷狗"
+        case .kuwo: return "酷我"
+        case .migu: return "咪咕"
+        case .qishui: return "汽水"
+        case .bilibili: return "哔哩哔哩"
+        case .bodian: return "波点"
+        case .webdav: return "WebDAV"
         }
     }
 
@@ -336,6 +360,7 @@ final class PlayerManager: NSObject, ObservableObject {
         switch quality {
         case .flac: return beansLocalized("无损", "Lossless")
         case .flac24bit: return beansLocalized("无损 24 位", "Lossless 24-bit")
+        case .master: return beansLocalized("母带", "Master")
         default: return quality.displayName
         }
     }
@@ -911,6 +936,7 @@ final class PlayerManager: NSObject, ObservableObject {
         }
         activeThirdPartyQuality = nil
         activeQQOfficialBR = nil
+        activePlaybackSourceLabel = nil
         playbackRecoveryInFlightSongKey = nil
         finalizedFailureSongKey = nil
         failureAutoSkipWorkItem?.cancel()
@@ -1704,12 +1730,14 @@ final class PlayerManager: NSObject, ObservableObject {
             let quality = thirdPartyQuality ?? NetworkAudioQuality.thirdPartyPreferred
             activeThirdPartyQuality = quality
             activeQQOfficialBR = nil
+            activePlaybackSourceLabel = beansLocalized("第三方解析", "Parser")
             if let songKey = currentSong?.identityKey {
                 attemptedThirdPartyQualitiesBySong[songKey, default: []].insert(quality.rawValue)
             }
         } else {
             activeThirdPartyQuality = nil
             activeQQOfficialBR = qqOfficialBR
+            activePlaybackSourceLabel = Self.playbackSourceName(for: loadedSong.source)
             if let songKey = currentSong?.identityKey, !attemptedQQOfficialBRs.isEmpty {
                 attemptedQQOfficialBRsBySong[songKey, default: []].formUnion(attemptedQQOfficialBRs)
             }
