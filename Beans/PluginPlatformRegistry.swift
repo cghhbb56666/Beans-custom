@@ -47,6 +47,10 @@ final class PluginPlatformRegistry: ObservableObject {
     private var updateCheckTask: Task<Void, Never>?
 
     private var runtimes: [String: PluginRuntime] = [:]
+    /// 首页栏目缓存（10 分钟）：每日/漫游点开时不用再调一次
+    /// getHomeFeed 现拉（2026-12-22 用户反馈每日好卡、Coda
+    /// 一点就开）。首页全量拉栏目时顺带按平台填好。
+    private var homeShelvesCache: [String: (fetchedAt: Date, shelves: [PluginHomeShelf])] = [:]
     private var manifests: [String: PluginManifest] = [:]
     private var loginMarkers: [String: BeansPluginLoginMarker] = [:]
 
@@ -581,6 +585,10 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 当天固定的一组歌，进列表页自己挑。取数顺序：栏目里带
     /// 「每日/日推」的先用；其次按日期轮换栏目歌单；再其次用
     /// 漫游之外的栏目歌曲；咪咕原生按星期轮换关键词补齐。
+    /// 2026-12-22 用户反馈咪咕/Apple 每日全是英文歌：此前按
+    /// 日期轮换到的正好是欧美/英文歌单。每日优先华语——歌单
+    /// 标题带华语/中文/国语的排前面，取回的歌里华语不够一半
+    /// 就换下一组；实在没有华语组才用原结果兜底，不空着。
     func dailySongs(platformID: String) async -> [Song] {
         await ensureReady()
         let shelves = await homeShelves(onlyPlatformID: platformID)
@@ -589,38 +597,107 @@ final class PluginPlatformRegistry: ObservableObject {
             var seen = Set<String>()
             return songs.filter { seen.insert($0.identityKey).inserted }
         }
+        func isChinese(_ song: Song) -> Bool {
+            (song.name + song.artists).unicodeScalars.contains {
+                (0x4E00...0x9FFF).contains(Int($0.value))
+            }
+        }
+        /// 华语优先的一组歌：华语歌够 10 首就只留华语；
+        /// 华语过半整组可用；否则返回 nil 让调用方换一组。
+        func chinesePreferred(_ songs: [Song]) -> [Song]? {
+            let unique = dedup(songs)
+            let chinese = unique.filter(isChinese)
+            if chinese.count >= 10 { return chinese }
+            if unique.count >= 10, chinese.count * 2 >= unique.count {
+                return unique
+            }
+            return nil
+        }
+        var fallback: [Song] = []
+        func noteFallback(_ songs: [Song]) {
+            if fallback.isEmpty, !songs.isEmpty { fallback = dedup(songs) }
+        }
         for shelf in shelves
         where shelf.title.contains("每日") || shelf.title.contains("日推")
             || shelf.title.lowercased().contains("daily") {
-            if !shelf.songs.isEmpty { return dedup(shelf.songs) }
+            if let preferred = chinesePreferred(shelf.songs) {
+                return preferred
+            }
+            noteFallback(shelf.songs)
             for playlist in shelf.playlists {
                 let songs = await pluginPlaylistSongs(playlist)
-                if !songs.isEmpty { return dedup(songs) }
+                if let preferred = chinesePreferred(songs) {
+                    return preferred
+                }
+                noteFallback(songs)
             }
         }
+        // 歌单按标题打分：华语/中文/国语/热歌靠前，欧美/英文靠后；
+        // 同分保持栏目原顺序。再按日期在前几组里轮换，同一天
+        // 点开是同一组，明天换一组。
+        func playlistScore(_ title: String) -> Int {
+            var score = 0
+            for word in ["华语", "中文", "国语", "华人"] where title.contains(word) {
+                score += 4
+            }
+            for word in ["热歌", "新歌", "流行", "经典", "情歌", "每日", "推荐"]
+            where title.contains(word) {
+                score += 1
+            }
+            for word in ["欧美", "英文", "英语", "外语", "西洋", "摇滚", "金属"]
+            where title.contains(word) {
+                score -= 4
+            }
+            return score
+        }
         let playlists = shelves.flatMap(\.playlists)
+            .enumerated()
+            .sorted {
+                let left = playlistScore($0.element.title)
+                let right = playlistScore($1.element.title)
+                return left == right ? $0.offset < $1.offset : left > right
+            }
+            .map { $0.element }
         if !playlists.isEmpty {
-            // 按日期轮换歌单：同一天点开是同一组，明天换一组。
-            for offset in 0..<min(playlists.count, 4) {
-                let songs = await pluginPlaylistSongs(
-                    playlists[(daySeed + offset) % playlists.count])
-                if songs.count >= 10 { return dedup(songs) }
-                if !songs.isEmpty, offset == min(playlists.count, 4) - 1 {
-                    return dedup(songs)
+            // 候选歌单并行拉，不再一个个等（每日卡顿主因之一）。
+            let window = min(playlists.count, 8)
+            let candidates = (0..<window).map {
+                playlists[(daySeed + $0) % window]
+            }
+            var fetched: [Int: [Song]] = [:]
+            await withTaskGroup(of: (Int, [Song]).self) { group in
+                for (index, playlist) in candidates.enumerated() {
+                    group.addTask { [self] in
+                        (index, await pluginPlaylistSongs(playlist))
+                    }
                 }
+                for await (index, songs) in group {
+                    fetched[index] = songs
+                }
+            }
+            for index in candidates.indices {
+                let songs = fetched[index] ?? []
+                if let preferred = chinesePreferred(songs) {
+                    return preferred
+                }
+                noteFallback(songs)
             }
         }
         let shelfSongs = dedup(shelves.flatMap(\.songs))
-        if shelfSongs.count >= 10 { return shelfSongs }
+        if let preferred = chinesePreferred(shelfSongs) { return preferred }
+        noteFallback(shelfSongs)
         if platformID == "migu" {
             let keywords = ["新歌", "热歌", "流行", "经典", "民谣", "摇滚", "情歌"]
             let keyword = keywords[daySeed % keywords.count]
             let songs = (try? await AdditionalCatalogSearchAPI.searchMigu(
                 keyword: keyword, limit: 30)) ?? []
-            if !songs.isEmpty { return dedup(songs) }
+            if let preferred = chinesePreferred(songs) { return preferred }
+            noteFallback(songs)
         }
-        if !shelfSongs.isEmpty { return shelfSongs }
-        return await recommendedSongs(platformID: platformID)
+        let recommended = await recommendedSongs(platformID: platformID)
+        if let preferred = chinesePreferred(recommended) { return preferred }
+        noteFallback(recommended)
+        return fallback
     }
 
     // MARK: - 插件首页栏目（coda.home@1，同 Coda 首页货架）
@@ -650,6 +727,12 @@ final class PluginPlatformRegistry: ObservableObject {
     /// Apple Music/咪咕等新装平台自动出栏目。Spotify 不加。
     func homeShelves(onlyPlatformID: String? = nil) async -> [PluginHomeShelf] {
         await ensureReady()
+        if let onlyPlatformID,
+           let cached = homeShelvesCache[onlyPlatformID],
+           Date().timeIntervalSince(cached.fetchedAt) < 600,
+           !cached.shelves.isEmpty {
+            return cached.shelves
+        }
         var shelves: [PluginHomeShelf] = []
         for platform in platforms
         where platform.enabled && platform.pluginID != nil
@@ -726,6 +809,16 @@ final class PluginPlatformRegistry: ObservableObject {
                 }
             }
             shelves += platformShelves
+        }
+        if let onlyPlatformID {
+            if !shelves.isEmpty {
+                homeShelvesCache[onlyPlatformID] = (Date(), shelves)
+            }
+        } else {
+            for platformID in Set(shelves.map(\.platformID)) {
+                homeShelvesCache[platformID] = (
+                    Date(), shelves.filter { $0.platformID == platformID })
+            }
         }
         return shelves
     }

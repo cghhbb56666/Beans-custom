@@ -118,6 +118,10 @@ struct DiscoverView: View {
     @State private var navigationPath: [DiscoverRoute] = []
     @State private var legacyRoute: DiscoverRoute?
     @State private var recommendationActionLoading: String?
+    /// 各平台每日推荐缓存：进首页就后台预拉，点开直接进列表
+    /// （2026-12-22 用户反馈每个平台每日都好卡、Coda 一点就开；
+    /// 此前点开才现拉网络）。当天内复用，拉不到的不缓存可重试。
+    @State private var platformDailyCache: [String: [Song]] = [:]
     /// 聚合漫游自己的加载态：不被其它卡片的 loading 挡住点不动（2026-12-20 用户反馈）。
     @State private var aggregateRoamingLoading = false
     @State private var aggregateRoamingGeneration = 0
@@ -1458,7 +1462,15 @@ struct DiscoverView: View {
                 let name = pluginRegistry.platform(id: platformID)?.name ?? platformID
                 ToastCenter.shared.show("\(name)暂时没有推荐，确认插件页已登录")
             } else {
-                player.play(songs: songs, startAt: 0)
+                // 2026-12-22 用户反馈 Apple 推荐每次都是同一首：
+                // 推荐流顺序固定、此前每次从第 0 首播。漫游每次
+                // 打乱顺序，且不以正在播的这首开头。
+                var shuffled = songs.shuffled()
+                if shuffled.count > 1,
+                   shuffled.first?.identityKey == player.currentSong?.identityKey {
+                    shuffled.swapAt(0, 1)
+                }
+                player.play(songs: shuffled, startAt: 0)
             }
         }
     }
@@ -1469,10 +1481,17 @@ struct DiscoverView: View {
     private func openPluginDaily(_ platformID: String) {
         let key = "pluginDaily-\(platformID)"
         guard recommendationActionLoading == nil else { return }
+        if let cached = platformDailyCache[platformID], !cached.isEmpty {
+            let short = pluginRegistry.platform(id: platformID)?.shortName ?? platformID
+            openRoute(DiscoverRoute.pluginPlaylistSongs(
+                cached, platformID == "applemusic" ? "Apple 每日" : "\(short)每日推荐"))
+            return
+        }
         recommendationActionLoading = key
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
             let songs = await pluginRegistry.dailySongs(platformID: platformID)
+            if !songs.isEmpty { platformDailyCache[platformID] = songs }
             if songs.isEmpty {
                 let name = pluginRegistry.platform(id: platformID)?.name ?? platformID
                 ToastCenter.shared.show("\(name)每日暂时没有内容，确认插件页已登录")
@@ -1508,7 +1527,7 @@ struct DiscoverView: View {
             if songs.isEmpty {
                 ToastCenter.shared.show("Apple Music 推荐暂时没有内容，确认插件页已登录")
             } else {
-                player.play(songs: songs, startAt: 0)
+                player.play(songs: songs.shuffled(), startAt: 0)
             }
         }
     }
@@ -1567,6 +1586,9 @@ struct DiscoverView: View {
                 .environmentObject(theme)
         }
         .task(id: homeShelvesTaskID) { await loadPlatformCardCovers() }
+        .task(id: "daily-prefetch-" + homeShelvesTaskID) {
+            await prefetchPlatformDaily()
+        }
     }
 
     // MARK: - 听歌模式下方栏目（同 Coda 首页货架，全平台）
@@ -1820,14 +1842,65 @@ struct DiscoverView: View {
         }
     }
 
+    /// 各平台每日的统一取数（预拉与点开共用同一口径）。
+    @MainActor
+    private func fetchPlatformDaily(_ platformID: String) async -> [Song] {
+        switch platformID {
+        case "netease":
+            return (try? await NetEaseAPI.shared.dailyRecommend()) ?? []
+        case "qq":
+            return (try? await QQMusicAPI.shared.recommendSongs(limit: 30)) ?? []
+        case "kugou":
+            return await loadKugouDailySongs(limit: 30)
+        case "qishui":
+            guard qishuiAPI.isLoggedIn else { return [] }
+            return (try? await qishuiAPI.dailySongs(limit: 30)) ?? []
+        case "bodian":
+            return (try? await BodianMusicAPI.shared.dailySongs(limit: 30)) ?? []
+        case "bilibili":
+            return (try? await BilibiliAPI.shared.recommendedSongs(limit: 30)) ?? []
+        case "kuwo":
+            return []
+        default:
+            return await pluginRegistry.dailySongs(platformID: platformID)
+        }
+    }
+
+    /// 进首页后台并行预拉各平台每日，点开时直接用缓存进列表。
+    @MainActor
+    private func prefetchPlatformDaily() async {
+        let ids = homeCardPlatformIDs.filter {
+            platformDailyCache[$0] == nil && $0 != "kuwo"
+        }
+        guard !ids.isEmpty else { return }
+        await withTaskGroup(of: (String, [Song]).self) { group in
+            for id in ids {
+                group.addTask {
+                    (id, await fetchPlatformDaily(id))
+                }
+            }
+            for await (id, songs) in group where !songs.isEmpty {
+                platformDailyCache[id] = songs
+            }
+        }
+    }
+
     /// 点开某平台每日推荐：现拉该平台的歌再进歌单页（可随机/全部播放），
     /// 歌单页刷新也按该平台拉，不受当前切换到的平台影响。
     private func openPlatformDaily(key: String, title: String, provider: SearchProvider, fetch: @escaping () async -> [Song]) {
         guard recommendationActionLoading == nil else { return }
+        if let cached = platformDailyCache[provider.pluginPlatformID],
+           !cached.isEmpty {
+            openRoute(DiscoverRoute.platformDailySongs(cached, provider))
+            return
+        }
         recommendationActionLoading = key
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
             let songs = await fetch()
+            if !songs.isEmpty {
+                platformDailyCache[provider.pluginPlatformID] = songs
+            }
             if songs.isEmpty {
                 ToastCenter.shared.show("\(title)暂时没有内容")
             } else {
@@ -2990,6 +3063,10 @@ struct DiscoverView: View {
             return
         }
         guard recommendationActionLoading == nil else { return }
+        if let cached = platformDailyCache["qishui"], !cached.isEmpty {
+            openRoute(DiscoverRoute.platformDailySongs(cached, .qishui))
+            return
+        }
         recommendationActionLoading = "qishuiDaily"
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
@@ -3006,6 +3083,7 @@ struct DiscoverView: View {
                 if songs.isEmpty {
                     ToastCenter.shared.show("汽水每日推荐暂时没有内容")
                 } else {
+                    platformDailyCache["qishui"] = songs
                     openRoute(DiscoverRoute.platformDailySongs(songs, .qishui))
                 }
             } catch {
