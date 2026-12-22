@@ -2341,75 +2341,84 @@ struct DiscoverView: View {
             loadingKey: nil,
             emphasized: true
         ) {
-            showAggregateRoaming = true
+            // 点卡直接播，不跳设置页（2026-12-22 用户反馈）。
+            startAggregateRoaming(append: false)
         }
     }
 
     /// 首页大卡下方的一条跨平台聚合漫游横条（仿 Coda，2026-12-20 用户截图）：
-    /// 左边粉紫圆标、标题+融合平台、右边播放钮，整条点开直接混播。
+    /// 左边粉紫圆标、标题+融合平台、右边播放钮，点横条直接混播；
+    /// 设置页单独走最右边小齿轮（2026-12-22 用户反馈点横条跳设置页）。
     private var aggregateRoamingBar: some View {
-        Button {
-            showAggregateRoaming = true
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .fill(LinearGradient(
-                            colors: [Color(red: 0.92, green: 0.30, blue: 0.62), Color(red: 0.45, green: 0.20, blue: 0.85)],
-                            startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: "wave.3.right")
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-                .frame(width: 52, height: 52)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("跨平台聚合漫游")
-                        .font(BeansFont.appFont(17, .bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text("融合各平台私人 FM、每日推荐与猜你喜欢")
-                        .font(BeansFont.appFont(13, .semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                }
-
-                Spacer(minLength: 0)
-
-                if aggregateRoamingLoading {
-                    ProgressView()
-                        .frame(width: 44, height: 44)
-                } else {
+        HStack(spacing: 6) {
+            Button {
+                startAggregateRoaming(append: false)
+            } label: {
+                HStack(spacing: 14) {
                     ZStack {
                         Circle()
-                            .fill(Color.primary.opacity(0.06))
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.primary.opacity(0.75))
+                            .fill(LinearGradient(
+                                colors: [Color(red: 0.92, green: 0.30, blue: 0.62), Color(red: 0.45, green: 0.20, blue: 0.85)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing))
+                        Image(systemName: "wave.3.right")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundStyle(.white)
                     }
-                    .frame(width: 44, height: 44)
+                    .frame(width: 52, height: 52)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("跨平台聚合漫游")
+                            .font(BeansFont.appFont(17, .bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("融合各平台私人 FM、每日推荐与猜你喜欢")
+                            .font(BeansFont.appFont(13, .semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    if aggregateRoamingLoading {
+                        ProgressView()
+                            .frame(width: 44, height: 44)
+                    } else {
+                        ZStack {
+                            Circle()
+                                .fill(Color.primary.opacity(0.06))
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(.primary.opacity(0.75))
+                        }
+                        .frame(width: 44, height: 44)
+                    }
                 }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(Color(uiColor: .secondarySystemBackground))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .buttonStyle(.plain)
+            .accessibilityLabel("跨平台聚合漫游，点开直接播放")
+
+            // 设置单独一个小钮：点横条直接播，点这里才进设置页。
+            Button {
+                showAggregateRoaming = true
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, height: 52)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("聚合漫游设置")
         }
-        .buttonStyle(.plain)
-        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .allowsHitTesting(true)
-        // 兜底点击：Button 的 action 若被上方横滑 ScrollView 的溢出命中区
-        // 吞掉，这个手势仍能触发；startAggregateRoaming 有加载守卫，
-        // 两个都触发也只开启一次。加载中再点也有提示，不用 .disabled 锁死
-        // （2026-12-20 用户反馈点下去连「正在开启」提示都没有）。
-        .simultaneousGesture(
-            TapGesture().onEnded { showAggregateRoaming = true }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color(uiColor: .secondarySystemBackground))
         )
-        .accessibilityLabel("跨平台聚合漫游，点开选平台和推荐来源")
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     // MARK: - 聚合漫游设置页（仿 Coda，2026-12-21 用户截图要求）
