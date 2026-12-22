@@ -1645,6 +1645,10 @@ struct SettingsView: View {
     @State private var backupIncludeWallpapers = false
     @State private var backupMessage: String?
     @State private var clearingImageCache = false
+    // build57 缓存管理
+    @AppStorage(BeansCacheManager.limitMBKey) private var cacheLimitMB = 1024
+    @State private var cacheSizeText = "计算中…"
+    @State private var clearingAllCache = false
     @State private var showFeedback = false
     @State private var showDiagnostics = false
     @State private var checkingUpdate = false
@@ -3944,6 +3948,72 @@ struct SettingsView: View {
                 }
             }
             .disabled(clearingImageCache)
+            // build57 缓存管理：看大小、设上限自动清理、手动清全部缓存
+            // （下载的歌和登录信息不在缓存里，不会被清掉）
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("缓存占用")
+                        .font(BeansFont.appFont(13))
+                        .foregroundStyle(Color.beansLabel)
+                    Spacer()
+                    Text(cacheSizeText)
+                        .font(BeansFont.appFont(13))
+                        .foregroundStyle(Color.beansComment)
+                }
+                HStack {
+                    Text("缓存上限（超了自动清理最旧的）")
+                        .font(BeansFont.appFont(13))
+                        .foregroundStyle(Color.beansLabel)
+                    Spacer()
+                    Menu {
+                        ForEach(BeansCacheManager.limitOptionsMB, id: \.self) { mb in
+                            Button {
+                                cacheLimitMB = mb
+                                refreshCacheSize(trim: true)
+                            } label: {
+                                if cacheLimitMB == mb {
+                                    Label(BeansCacheManager.limitTitle(mb), systemImage: "checkmark")
+                                } else {
+                                    Text(BeansCacheManager.limitTitle(mb))
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(BeansCacheManager.limitTitle(cacheLimitMB))
+                                .font(BeansFont.appFont(13, .semibold))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.beansAmber)
+                    }
+                }
+                Text("歌单离线下载在歌单页右上角「批量下载」；缓存只含封面、锁屏图等可再生文件，清掉不影响下载的歌和登录。")
+                    .font(BeansFont.appFont(11))
+                    .foregroundStyle(Color.beansComment)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(14)
+            .background {
+                BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+            .onAppear { refreshCacheSize(trim: false) }
+            backupActionButton(
+                icon: clearingAllCache ? "arrow.triangle.2.circlepath" : "trash.slash",
+                title: clearingAllCache ? "正在清理缓存…" : "清理全部缓存"
+            ) {
+                guard !clearingAllCache else { return }
+                clearingAllCache = true
+                Task { @MainActor in
+                    let size = await Task.detached(priority: .utility) {
+                        BeansCacheManager.clearAll()
+                    }.value
+                    clearingAllCache = false
+                    cacheSizeText = BeansCacheManager.formattedSize(size)
+                    backupMessage = "已清理全部缓存（下载的歌和登录不受影响）"
+                }
+            }
+            .disabled(clearingAllCache)
             if let backupMessage {
                 Text(backupMessage)
                     .font(BeansFont.appFont(11))
@@ -3951,6 +4021,16 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             }
+        }
+    }
+
+    @MainActor
+    private func refreshCacheSize(trim: Bool) {
+        Task { @MainActor in
+            let size = await Task.detached(priority: .utility) {
+                trim ? BeansCacheManager.trimIfNeeded() : BeansCacheManager.totalSize()
+            }.value
+            cacheSizeText = BeansCacheManager.formattedSize(size)
         }
     }
 

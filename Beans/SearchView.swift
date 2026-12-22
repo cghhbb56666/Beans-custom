@@ -1730,17 +1730,36 @@ struct SearchView: View {
         }
     }
 
+    /// build57 聚合搜索去重：歌名+歌手归一化（去括号版本标记、
+    /// 歌手顺序无关）且时长接近才算同一首；同一首保留音质能力
+    /// 强的平台版本（QQ/网易云/酷狗母带线优先），结果顺序稳定，
+    /// 不再随各平台返回快慢每次都不一样。
     private func deduplicatedSongs(_ songs: [Song]) -> [Song] {
-        var seen = Set<String>()
-        return songs.filter { song in
-            let title = song.name
-                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-                .lowercased()
-            let artists = song.artists
-                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-                .lowercased()
-            return seen.insert("\(title)|\(artists)").inserted
+        let priority: [SongSource: Int] = [
+            .qq: 0, .netease: 1, .kugou: 2, .qishui: 3,
+            .bodian: 4, .kuwo: 5, .migu: 6, .bilibili: 7, .webdav: 8,
+        ]
+        var bestByKey: [String: (index: Int, song: Song)] = [:]
+        var order: [String] = []
+        for (index, song) in songs.enumerated() {
+            let key = SongMatchKey.make(for: song)
+            if let existing = bestByKey[key] {
+                let sameRecording = song.duration <= 0 || existing.song.duration <= 0
+                    || abs(song.duration - existing.song.duration) <= 12
+                if sameRecording,
+                   (priority[song.source] ?? 9) < (priority[existing.song.source] ?? 9) {
+                    bestByKey[key] = (existing.index, song)
+                } else if !sameRecording {
+                    let variantKey = key + "#\(index)"
+                    bestByKey[variantKey] = (index, song)
+                    order.append(variantKey)
+                }
+            } else {
+                bestByKey[key] = (index, song)
+                order.append(key)
+            }
         }
+        return order.compactMap { bestByKey[$0]?.song }
     }
 
     private func catalogSongs(

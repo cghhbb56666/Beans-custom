@@ -1261,19 +1261,24 @@ final class PlayerManager: NSObject, ObservableObject {
         }
     }
 
-    /// 当前歌曲已经通过第三方音源播放，或当前歌曲属于会员歌曲时，提前解析下一首。
-    /// 解析结果只进入 UnblockService 的短缓存，不会改动播放队列或播放器状态。
+    /// build57 提速：不再只在第三方/VIP 时预取——每首歌开播后就提前
+    /// 解析接下来两首（结果进 UnblockService 短缓存）并预拉封面，
+    /// 切歌时直接命中缓存，向 Coda 一点就开靠。不改队列和播放器状态。
     private func prefetchNextThirdPartyIfNeeded(currentWasThirdParty: Bool, song: Song? = nil) {
-        guard externalSourcesEnabled,
-              playMode != .repeatOne,
-              currentWasThirdParty || song?.isVIP == true,
-              let nextSong = nextSongForPrefetch else { return }
+        guard playMode != .repeatOne else { return }
+        let upcoming = Array(upcomingQueue.prefix(2).map(\.song))
+        guard !upcoming.isEmpty else { return }
+        CoverImagePrefetcher.shared.prefetch(songs: upcoming)
+        guard externalSourcesEnabled else { return }
 
         thirdPartyPrefetchTask?.cancel()
         let quality = NetworkAudioQuality.thirdPartyPreferred
         thirdPartyPrefetchTask = Task { [weak self] in
             guard let self else { return }
-            _ = await self.resolveThirdParty(song: nextSong, quality: quality, strict: false)
+            for nextSong in upcoming {
+                if Task.isCancelled { return }
+                _ = await self.resolveThirdParty(song: nextSong, quality: quality, strict: false)
+            }
         }
     }
 
@@ -2150,8 +2155,12 @@ final class PlayerManager: NSObject, ObservableObject {
             crossPlatformFallbackTriedSources.insert(song.source.rawValue)
         }
 
-        let sources = SongSource.allCases.filter {
-            $0 != song.source && $0 != .webdav
+        // build57：按音质能力排优先级（QQ/网易云/酷狗有母带线在前），
+        // 并行查找而不是逐个平台串行等，播不了换平台更快；取流仍走
+        // 完整播放链的最高音质，不降音质。
+        let priority: [SongSource] = [.qq, .netease, .kugou, .qishui, .bodian, .kuwo, .migu, .bilibili]
+        let sources = priority.filter {
+            $0 != song.source
                 && !crossPlatformFallbackTriedSources.contains($0.rawValue)
         }
         guard !sources.isEmpty else { return false }
@@ -2165,15 +2174,26 @@ final class PlayerManager: NSObject, ObservableObject {
         }
         Task { [weak self] in
             guard let self else { return }
-            var replacement: Song?
             for source in sources {
-                guard !Task.isCancelled else { return }
                 self.crossPlatformFallbackTriedSources.insert(source.rawValue)
-                if let candidate = await self.matchingSong(song, on: source) {
-                    replacement = candidate
-                    break
-                }
             }
+            let found: [(Int, Song)] = await withTaskGroup(of: (Int, Song)?.self) { group in
+                for (index, source) in sources.enumerated() {
+                    group.addTask { [weak self] in
+                        guard let self,
+                              let candidate = await self.matchingSong(song, on: source)
+                        else { return nil }
+                        return (index, candidate)
+                    }
+                }
+                var values: [(Int, Song)] = []
+                for await value in group {
+                    if let value { values.append(value) }
+                }
+                return values
+            }
+            guard !Task.isCancelled else { return }
+            let replacement = found.min { $0.0 < $1.0 }?.1
 
             await MainActor.run {
                 guard generation == self.loadGeneration,
@@ -3208,7 +3228,10 @@ final class PlayerManager: NSObject, ObservableObject {
     private func refreshLockLyric(at seconds: Double) {
         guard let song = currentSong, lockLyricSongKey == song.identityKey,
               !lockLyricLines.isEmpty, nowPlayingSongKey == song.identityKey else { return }
-        let current = lockLyricLines.last(where: { $0.time <= seconds })?.text
+        // build57：锁屏歌词和播放页共用用户校准偏移（此前锁屏用原始
+        // 进度，用户调了偏移后锁屏和播放页对不上）。
+        let effective = LyricTiming.effectiveProgress(seconds)
+        let current = lockLyricLines.last(where: { $0.time <= effective })?.text
         guard current != lockLyricText else { return }
         lockLyricText = current
         nowPlayingInfo[MPMediaItemPropertyTitle] = current ?? song.name

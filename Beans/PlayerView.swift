@@ -1955,6 +1955,15 @@ struct PlayerView: View {
                 showMoreActions = false
                 showSleepTimer = true
             }
+            // build57：不喜欢这首——记下后各平台漫游少推，并自动下一首
+            moreActionRow("不喜欢这首，漫游少推", systemName: "hand.thumbsdown") {
+                showMoreActions = false
+                if let song {
+                    RoamingFeedback.markDisliked(song)
+                    ToastCenter.shared.show("已记下，漫游少推这首")
+                    player.next()
+                }
+            }
             moreActionRow("添加到本地歌单", systemName: "text.badge.plus") {
                 showMoreActions = false
                 showAddToLocalPlaylist = true

@@ -19,17 +19,40 @@ final class FavoritesStore: ObservableObject {
     private let qqKey = "beans.fav.qq.v1"
     private let kugouKey = "beans.fav.kugou.v1"
     private let kugouOfficialKey = "beans.fav.kugou.official.v1"
+    /// build57 跨平台统一收藏键（歌名+歌手归一化）：收藏一次，
+    /// 同一首歌在各平台都显示已收藏，不用每个平台再点一遍。
+    private let unifiedKey = "beans.fav.unifiedKeys.v1"
+    @Published private(set) var unifiedFavoriteKeys: Set<String> = []
 
     private init() {
         qqFavoriteSongs = Self.loadSongs(qqKey)
         neteaseFavoriteSongs = Self.loadSongs(neteaseKey)
         kugouFavoriteSongs = Self.loadSongs(kugouKey)
         kugouOfficialFavoriteSongs = Self.loadSongs(kugouOfficialKey)
+        unifiedFavoriteKeys = Set(defaults.stringArray(forKey: unifiedKey) ?? [])
+        // 老收藏播种进统一键，升级后跨平台立刻生效。
+        let seeded = (qqFavoriteSongs + neteaseFavoriteSongs + kugouFavoriteSongs)
+            .map { SongMatchKey.make(for: $0) }
+        if !seeded.isEmpty {
+            unifiedFavoriteKeys.formUnion(seeded)
+            saveUnifiedKeys()
+        }
+    }
+
+    private func saveUnifiedKeys() {
+        defaults.set(Array(unifiedFavoriteKeys), forKey: unifiedKey)
+    }
+
+    private func updateUnified(_ song: Song, liked: Bool) {
+        let key = SongMatchKey.make(for: song)
+        if liked { unifiedFavoriteKeys.insert(key) } else { unifiedFavoriteKeys.remove(key) }
+        saveUnifiedKeys()
     }
 
     /// 该歌曲是否已收藏
     func isLiked(_ song: Song?) -> Bool {
         guard let song else { return false }
+        if unifiedFavoriteKeys.contains(SongMatchKey.make(for: song)) { return true }
         switch song.source {
         case .netease:
             return neteaseFavoriteSongs.contains { $0.id == song.id }
@@ -63,23 +86,27 @@ final class FavoritesStore: ObservableObject {
     /// 切换收藏状态；返回是否成功（云端同步失败时网易云会回滚）
     @discardableResult
     func toggle(_ song: Song) async -> Bool {
+        let targetLiked = !isLiked(song)
+        updateUnified(song, liked: targetLiked)
         switch song.source {
         case .netease:
-            let liked = !isLiked(song)
+            let liked = targetLiked
             updateNetease(song, liked: liked)
             do {
                 let ok = try await NetEaseAPI.shared.like(id: song.id, liked: liked)
                 if !ok {
                     updateNetease(song, liked: !liked)
+                    updateUnified(song, liked: !targetLiked)
                     return false
                 }
                 return true
             } catch {
                 updateNetease(song, liked: !liked)
+                updateUnified(song, liked: !targetLiked)
                 return false
             }
         case .qq:
-            let liked = !isLiked(song)
+            let liked = targetLiked
             updateQQ(song, liked: liked)
             guard let mid = song.qqMid, !mid.isEmpty else {
                 BeansLogger.shared.log("QQ 红心缺少 songmid，已保留本地收藏：\(song.name) liked=\(liked)", level: .warn)
@@ -93,11 +120,11 @@ final class FavoritesStore: ObservableObject {
             }
             return true
         case .kugou:
-            let liked = !isLiked(song)
+            let liked = targetLiked
             updateKugou(song, liked: liked)
             return true
         case .kuwo, .migu, .qishui, .bilibili, .bodian, .webdav:
-            let liked = !isLiked(song)
+            let liked = targetLiked
             updateKugou(song, liked: liked)
             return true
         }

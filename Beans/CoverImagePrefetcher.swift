@@ -35,6 +35,11 @@ final class CoverImagePrefetcher {
         schedule(urls)
     }
 
+    /// build57：切歌前提前拉接下来几首的封面，切过去不闪空白。
+    func prefetch(songs: [Song]) {
+        schedule(Self.urls(in: songs))
+    }
+
     /// 主页请求完成后立即补充本次新拿到的封面，不必等下次启动。
     func prefetch(snapshot: DiscoverCache.Snapshot) {
         schedule(Self.urls(in: snapshot))

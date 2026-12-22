@@ -164,6 +164,9 @@ struct DiscoverView: View {
     @AppStorage("beans.homeSource") private var homeSourceRaw = SearchProvider.bilibili.rawValue
     /// 每日推荐的旧版横向歌曲卡样式，默认使用新版推荐卡片。
     @AppStorage("beans.home.dailySongsListStyle") private var dailySongsListStyle = false
+    /// build57 漫游过滤英文歌开关（聚合漫游设置页）
+    @AppStorage(RoamingFeedback.filterEnglishKey) private var roamingFilterEnglish = false
+    @State private var roamingDislikedCount = RoamingFeedback.dislikedCount
     @AppStorage("beans.homeGreetingText") private var homeGreetingText = ""
     @AppStorage("beans.homeGreetingSize") private var homeGreetingSize = 30.0
     @AppStorage("beans.homeGreetingHeight") private var homeGreetingHeight = 0.0
@@ -265,6 +268,8 @@ struct DiscoverView: View {
         _aggregateRoamingDisabledIDs = State(initialValue: Set(
             UserDefaults.standard.stringArray(
                 forKey: "beans.aggregateRoaming.disabledIDs") ?? []))
+        // build57：每日推荐磁盘缓存，冷启动点开秒进，后台再刷新。
+        _platformDailyCache = State(initialValue: PlatformDailyDiskCache.load())
         _aggregateRoamingSourceByID = State(initialValue:
             UserDefaults.standard.dictionary(
                 forKey: "beans.aggregateRoaming.sourceByID") as? [String: String] ?? [:])
@@ -1457,7 +1462,7 @@ struct DiscoverView: View {
         recommendationActionLoading = key
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
-            let songs = await pluginRegistry.roamingSongs(platformID: platformID)
+            let songs = RoamingFeedback.filterRoaming(await pluginRegistry.roamingSongs(platformID: platformID))
             if songs.isEmpty {
                 let name = pluginRegistry.platform(id: platformID)?.name ?? platformID
                 ToastCenter.shared.show("\(name)暂时没有推荐，确认插件页已登录")
@@ -1491,7 +1496,7 @@ struct DiscoverView: View {
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
             let songs = await pluginRegistry.dailySongs(platformID: platformID)
-            if !songs.isEmpty { platformDailyCache[platformID] = songs }
+            cachePlatformDaily(platformID, songs)
             if songs.isEmpty {
                 let name = pluginRegistry.platform(id: platformID)?.name ?? platformID
                 ToastCenter.shared.show("\(name)每日暂时没有内容，确认插件页已登录")
@@ -1508,7 +1513,7 @@ struct DiscoverView: View {
         recommendationActionLoading = "bilibiliFM"
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
-            let songs = (try? await BilibiliAPI.shared.recommendedSongs(limit: 30)) ?? []
+            let songs = RoamingFeedback.filterRoaming((try? await BilibiliAPI.shared.recommendedSongs(limit: 30)) ?? [])
             if songs.isEmpty {
                 ToastCenter.shared.show("哔哩漫游暂时没有推荐")
             } else {
@@ -1523,7 +1528,7 @@ struct DiscoverView: View {
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
             pluginRegistry.loadIfNeeded()
-            let songs = await pluginRegistry.recommendedSongs(platformID: "applemusic")
+            let songs = RoamingFeedback.filterRoaming(await pluginRegistry.recommendedSongs(platformID: "applemusic"))
             if songs.isEmpty {
                 ToastCenter.shared.show("Apple Music 推荐暂时没有内容，确认插件页已登录")
             } else {
@@ -1866,12 +1871,19 @@ struct DiscoverView: View {
         }
     }
 
+    /// 每日缓存写入内存+磁盘（当天有效，冷启动秒开）。
+    @MainActor
+    private func cachePlatformDaily(_ platformID: String, _ songs: [Song]) {
+        guard !songs.isEmpty else { return }
+        platformDailyCache[platformID] = songs
+        PlatformDailyDiskCache.save(platformDailyCache)
+    }
+
     /// 进首页后台并行预拉各平台每日，点开时直接用缓存进列表。
+    /// build57：有磁盘缓存也后台刷新一遍（先用旧的秒开，新的到了替换）。
     @MainActor
     private func prefetchPlatformDaily() async {
-        let ids = homeCardPlatformIDs.filter {
-            platformDailyCache[$0] == nil && $0 != "kuwo"
-        }
+        let ids = homeCardPlatformIDs.filter { $0 != "kuwo" }
         guard !ids.isEmpty else { return }
         await withTaskGroup(of: (String, [Song]).self) { group in
             for id in ids {
@@ -1880,7 +1892,7 @@ struct DiscoverView: View {
                 }
             }
             for await (id, songs) in group where !songs.isEmpty {
-                platformDailyCache[id] = songs
+                cachePlatformDaily(id, songs)
             }
         }
     }
@@ -1898,9 +1910,7 @@ struct DiscoverView: View {
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
             let songs = await fetch()
-            if !songs.isEmpty {
-                platformDailyCache[provider.pluginPlatformID] = songs
-            }
+            cachePlatformDaily(provider.pluginPlatformID, songs)
             if songs.isEmpty {
                 ToastCenter.shared.show("\(title)暂时没有内容")
             } else {
@@ -1916,9 +1926,9 @@ struct DiscoverView: View {
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
             // 取歌加超时，慢就提示，不让按钮一直转圈干等。
-            let songs = await roamingBucket(timeoutSeconds: 6) {
+            let songs = RoamingFeedback.filterRoaming(await roamingBucket(timeoutSeconds: 6) {
                 await kuwoRoamingSongs()
-            }
+            })
             if songs.isEmpty {
                 ToastCenter.shared.show("酷我漫游暂时没有推荐")
             } else {
@@ -2503,6 +2513,62 @@ struct DiscoverView: View {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .fill(Color(uiColor: .secondarySystemGroupedBackground)))
 
+                    // build57：漫游偏好——英文过滤、不喜欢记录、换一批
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle(isOn: $roamingFilterEnglish) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("漫游过滤英文歌")
+                                    .font(BeansFont.appFont(15))
+                                Text("开启后各平台漫游和聚合漫游只推中文歌")
+                                    .font(BeansFont.appFont(12))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tint(Color(red: 0.92, green: 0.27, blue: 0.30))
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("不喜欢的歌：\(roamingDislikedCount) 首")
+                                    .font(BeansFont.appFont(15))
+                                Text("播放页更多菜单点「不喜欢这首」，漫游少推")
+                                    .font(BeansFont.appFont(12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("清除记录") {
+                                RoamingFeedback.clearDisliked()
+                                roamingDislikedCount = 0
+                                ToastCenter.shared.show("已清除不喜欢记录")
+                            }
+                            .font(BeansFont.appFont(14, .semibold))
+                            .foregroundStyle(Color(red: 0.92, green: 0.27, blue: 0.30))
+                            .disabled(roamingDislikedCount == 0)
+                        }
+                        Divider()
+                        Button {
+                            startAggregateRoaming(append: false)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                Text("换一批重新漫游")
+                                    .font(BeansFont.appFont(15, .bold))
+                            }
+                            .foregroundStyle(Color(red: 0.92, green: 0.27, blue: 0.30))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color(red: 0.92, green: 0.27, blue: 0.30).opacity(0.10)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(aggregateRoamingLoading)
+                    }
+                    .padding(16)
+                    .background(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(Color(uiColor: .secondarySystemGroupedBackground)))
+                    .onAppear { roamingDislikedCount = RoamingFeedback.dislikedCount }
+
                     Text("参与漫游的平台与模式")
                         .font(BeansFont.appFont(20, .bold))
                         .foregroundStyle(.secondary)
@@ -2882,6 +2948,8 @@ struct DiscoverView: View {
                     }
                 }
             }
+            // build57：聚合漫游过滤不喜欢/英文歌（开关在漫游设置页）。
+            mixed = RoamingFeedback.filterRoaming(mixed)
             if !mixed.isEmpty {
                 if append, !player.queue.isEmpty {
                     player.append(songs: mixed)
@@ -2915,7 +2983,7 @@ struct DiscoverView: View {
         Task { @MainActor in
             defer { recommendationActionLoading = nil }
             do {
-                let songs = try await bodianAPI.personalFM()
+                let songs = RoamingFeedback.filterRoaming(try await bodianAPI.personalFM())
                 if songs.isEmpty {
                     ToastCenter.shared.show("波点私人漫游暂时没有推荐")
                 } else {
@@ -3038,7 +3106,7 @@ struct DiscoverView: View {
             do {
                 // 先拿第一页（约 10 首）立刻播，后台再补满 30 首追加队列：
                 // 此前等 3 页串行请求全部回来才起播，点开要卡好几秒。
-                let songs = try await QQMusicAPI.shared.recommendSongs(limit: 10)
+                let songs = RoamingFeedback.filterRoaming(try await QQMusicAPI.shared.recommendSongs(limit: 10))
                 if songs.isEmpty {
                     ToastCenter.shared.show("猜你喜欢暂时没有推荐")
                 } else {
@@ -3046,7 +3114,7 @@ struct DiscoverView: View {
                     ToastCenter.shared.show("已开启猜你喜欢")
                     Task { @MainActor in
                         if let more = try? await QQMusicAPI.shared.recommendSongs(limit: 30) {
-                            player.append(songs: more)
+                            player.append(songs: RoamingFeedback.filterRoaming(more))
                         }
                     }
                 }
@@ -3083,7 +3151,7 @@ struct DiscoverView: View {
                 if songs.isEmpty {
                     ToastCenter.shared.show("汽水每日推荐暂时没有内容")
                 } else {
-                    platformDailyCache["qishui"] = songs
+                    cachePlatformDaily("qishui", songs)
                     openRoute(DiscoverRoute.platformDailySongs(songs, .qishui))
                 }
             } catch {
@@ -3108,7 +3176,7 @@ struct DiscoverView: View {
                     qishuiScenes = scenes
                 }
                 let resolved = scenes.first { $0.title == scene.title } ?? scene
-                let songs = try await qishuiAPI.feedSongs(scene: resolved)
+                let songs = RoamingFeedback.filterRoaming(try await qishuiAPI.feedSongs(scene: resolved))
                 if songs.isEmpty {
                     ToastCenter.shared.show("汽水漫游暂时没有推荐")
                 } else {
@@ -3133,7 +3201,8 @@ struct DiscoverView: View {
         Task { @MainActor in
             var didStartPlayback = false
             do {
-                _ = try await NetEaseAPI.shared.personalFM(limit: 60) { batch in
+                _ = try await NetEaseAPI.shared.personalFM(limit: 60) { rawBatch in
+                    let batch = RoamingFeedback.filterRoaming(rawBatch)
                     guard !batch.isEmpty else { return }
                     if didStartPlayback {
                         player.append(songs: batch)
@@ -3164,7 +3233,7 @@ struct DiscoverView: View {
         Task {
             defer { Task { @MainActor in recommendationActionLoading = nil } }
             do {
-                let songs = try await KugouMusicAPI.shared.personalFM(limit: 12)
+                let songs = RoamingFeedback.filterRoaming(try await KugouMusicAPI.shared.personalFM(limit: 12))
                 await MainActor.run {
                     if songs.isEmpty {
                         ToastCenter.shared.show("私人漫游暂时没有推荐")
