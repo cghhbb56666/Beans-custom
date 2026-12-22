@@ -799,10 +799,9 @@ final class DeviceReporter {
                 NotificationCenter.default.post(name: .beansBackendBlockStateDidChange, object: nil)
             }
         }
-        if let downloadUnlocked = response.downloadUnlocked {
-            // 后台取消解锁时会明确返回 false；不能只处理 true，
-            // 否则客户端会永久保留上一次的下载权限。
-            UserDefaults.standard.set(downloadUnlocked, forKey: BeansBackendSettings.downloadUnlockKey)
+        if response.downloadUnlocked == true {
+            // 自用定制版下载常开，后台返回 false 也不再锁回去。
+            UserDefaults.standard.set(true, forKey: BeansBackendSettings.downloadUnlockKey)
         }
         if let downloadGlobalEnabled = response.downloadGlobalEnabled {
             UserDefaults.standard.set(downloadGlobalEnabled, forKey: BeansBackendSettings.downloadGlobalUnlockKey)

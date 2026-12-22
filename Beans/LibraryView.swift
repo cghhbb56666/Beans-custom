@@ -74,6 +74,7 @@ struct LibraryView: View {
 
     @State private var showHistory = false
     @State private var showWebDAV = false
+    @State private var showCloudDrive = false
     @State private var selectedBilibiliVideo: Song?
     @State private var showLibraryPlatformMenu = false
     @State private var showProfile = false
@@ -210,6 +211,13 @@ struct LibraryView: View {
                                     .font(BeansFont.appFont(15, .semibold))
                                     .foregroundStyle(Color.beansLabel)
                             }
+                            Button {
+                                showCloudDrive = true
+                            } label: {
+                                Label("网盘音乐（阿里/百度/光鸭）", systemImage: "cloud.fill")
+                                    .font(BeansFont.appFont(15, .semibold))
+                                    .foregroundStyle(Color.beansLabel)
+                            }
                         case "我的歌单":
                             switch source {
                             case .netease: playlistsSection
@@ -268,6 +276,9 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $showWebDAV) {
             WebDAVView().environmentObject(player)
+        }
+        .sheet(isPresented: $showCloudDrive) {
+            CloudDriveView()
         }
         .fullScreenCover(item: $selectedBilibiliVideo) { song in
             BilibiliNativeStandaloneStack(initialRoute: .video(song))
