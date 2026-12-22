@@ -4,7 +4,8 @@ import AVFoundation
 // MARK: - 网盘音乐（参考 Aloha：阿里云盘 / 百度网盘 / 光鸭云盘）
 // 阿里云盘：填 refresh_token（扫码登录后从 alipan 网页版获取），可浏览文件夹、点歌直接播放。
 // 百度网盘：填 Cookie（需含 BDUSS），可浏览文件夹、点歌尝试取直链播放。
-// 光鸭云盘：填 access_token / refresh_token，先保存凭据，接口联调中。
+// 光鸭云盘：手机号验证码登录（captcha/init → 发验证码 → verify → signin），
+// 登录后保存 access_token / refresh_token，可浏览文件夹、点歌直接播放。
 
 struct CloudFile: Identifiable {
     let id: String
@@ -32,6 +33,8 @@ final class CloudDriveStore: ObservableObject {
     private var aliyunDriveID = ""
     private var currentPath = "/"
     private var pathStack: [String] = []
+    private var guangyaVerificationID = ""
+    private var guangyaAccessToken = ""
 
     private func postJSON(_ urlString: String, body: [String: Any], headers: [String: String] = [:]) async throws -> [String: Any] {
         guard let url = URL(string: urlString) else { throw URLError(.badURL) }
@@ -184,6 +187,277 @@ final class CloudDriveStore: ObservableObject {
         await loadBaidu(cookie: cookie, path: parent.isEmpty ? "/" : parent)
     }
 
+    // MARK: 光鸭云盘（手机号验证码登录）
+    private static let guangyaClientID = "aMe-8VSlkrbQXpUR"
+
+    private func guangyaDeviceID() -> String {
+        let key = "beans.cloud.guangyaDeviceID"
+        if let saved = UserDefaults.standard.string(forKey: key), saved.count == 32 {
+            return saved
+        }
+        let generated = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        UserDefaults.standard.set(generated, forKey: key)
+        return generated
+    }
+
+    private func guangyaAccountHeaders(captchaToken: String? = nil) -> [String: String] {
+        let deviceID = guangyaDeviceID()
+        var headers = [
+            "Accept": "application/json, text/plain, */*",
+            "X-Device-Model": "chrome%2F147.0.0.0",
+            "X-Device-Name": "PC-Chrome",
+            "X-Device-Sign": "wdi10.\(deviceID)",
+            "X-Net-Work-Type": "NONE",
+            "X-OS-Version": "MacIntel",
+            "X-Platform-Version": "1",
+            "X-Protocol-Version": "301",
+            "X-Provider-Name": "NONE",
+            "X-SDK-Version": "9.0.2",
+            "X-Client-Id": Self.guangyaClientID,
+            "X-Client-Version": "0.0.1",
+            "X-Device-Id": deviceID
+        ]
+        if let captchaToken, !captchaToken.isEmpty {
+            headers["X-Captcha-Token"] = captchaToken
+        }
+        return headers
+    }
+
+    private func normalizeGuangyaPhone(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+        if trimmed.hasPrefix("+86"), trimmed.count > 3 {
+            return "+86 " + String(trimmed.dropFirst(3))
+        }
+        if trimmed.hasPrefix("+") { return trimmed }
+        let digits = trimmed.filter(\.isNumber)
+        if digits.count == 11 { return "+86 \(digits)" }
+        if digits.hasPrefix("86"), digits.count == 13 {
+            return "+86 " + String(digits.dropFirst(2))
+        }
+        return trimmed
+    }
+
+    private func guangyaError(_ json: [String: Any]) -> String? {
+        if let desc = json["error_description"] as? String, !desc.isEmpty { return desc }
+        if let error = json["error"] as? String, !error.isEmpty { return error }
+        if let msg = json["msg"] as? String, !msg.isEmpty, msg != "success" { return msg }
+        return nil
+    }
+
+    /// 第一步：发短信验证码。成功后把 verification_id 留在 store 里等第二步用。
+    func sendGuangyaCode(phone rawPhone: String) async {
+        let phone = normalizeGuangyaPhone(rawPhone)
+        guard phone.filter(\.isNumber).count >= 11 else {
+            status = "先填手机号"
+            return
+        }
+        loading = true
+        defer { loading = false }
+        do {
+            let captcha = try await postJSON(
+                "https://account.guangyapan.com/v1/shield/captcha/init",
+                body: [
+                    "client_id": Self.guangyaClientID,
+                    "action": "POST:/v1/auth/verification",
+                    "device_id": guangyaDeviceID(),
+                    "meta": [
+                        "username": phone,
+                        "phone_number": phone,
+                        "VERIFICATION_PHONE": phone
+                    ]
+                ],
+                headers: guangyaAccountHeaders()
+            )
+            guard let captchaToken = captcha["captcha_token"] as? String, !captchaToken.isEmpty else {
+                status = "光鸭发验证码失败：\(guangyaError(captcha) ?? "拿不到 captcha_token")"
+                return
+            }
+            let verification = try await postJSON(
+                "https://account.guangyapan.com/v1/auth/verification",
+                body: [
+                    "phone_number": phone,
+                    "captcha_token": captchaToken,
+                    "target": "ANY",
+                    "client_id": Self.guangyaClientID
+                ],
+                headers: guangyaAccountHeaders(captchaToken: captchaToken)
+            )
+            guard let verificationID = verification["verification_id"] as? String, !verificationID.isEmpty else {
+                status = "光鸭发验证码失败：\(guangyaError(verification) ?? "拿不到 verification_id")"
+                return
+            }
+            guangyaVerificationID = verificationID
+            status = "验证码已发到 \(phone)，填下面再点「验证码登录」"
+        } catch {
+            status = "光鸭发验证码失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 第二步：填验证码登录，成功返回 (access_token, refresh_token) 给界面保存。
+    func loginGuangya(phone rawPhone: String, code rawCode: String) async -> (String, String)? {
+        let phone = normalizeGuangyaPhone(rawPhone)
+        let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else {
+            status = "先填验证码"
+            return nil
+        }
+        guard !guangyaVerificationID.isEmpty else {
+            status = "先点「发送验证码」，收到短信再登录"
+            return nil
+        }
+        loading = true
+        defer { loading = false }
+        do {
+            let verify = try await postJSON(
+                "https://account.guangyapan.com/v1/auth/verification/verify",
+                body: [
+                    "verification_id": guangyaVerificationID,
+                    "verification_code": code,
+                    "client_id": Self.guangyaClientID
+                ],
+                headers: guangyaAccountHeaders()
+            )
+            guard let verificationToken = verify["verification_token"] as? String, !verificationToken.isEmpty else {
+                status = "验证码不对或已过期：\(guangyaError(verify) ?? "校验失败")，重新发一次"
+                return nil
+            }
+            let signin = try await postJSON(
+                "https://account.guangyapan.com/v1/auth/signin",
+                body: [
+                    "verification_code": code,
+                    "verification_token": verificationToken,
+                    "username": phone,
+                    "client_id": Self.guangyaClientID
+                ],
+                headers: guangyaAccountHeaders()
+            )
+            guard let access = signin["access_token"] as? String, !access.isEmpty else {
+                status = "光鸭登录失败：\(guangyaError(signin) ?? "拿不到 access_token")"
+                return nil
+            }
+            let refresh = (signin["refresh_token"] as? String) ?? ""
+            guangyaAccessToken = access
+            guangyaVerificationID = ""
+            status = "光鸭登录成功，正在加载文件…"
+            return (access, refresh)
+        } catch {
+            status = "光鸭登录失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private func refreshGuangya(refreshToken: String) async -> (String, String)? {
+        guard !refreshToken.isEmpty else { return nil }
+        let json = try? await postJSON(
+            "https://account.guangyapan.com/v1/auth/token",
+            body: [
+                "refresh_token": refreshToken,
+                "client_id": Self.guangyaClientID,
+                "grant_type": "refresh_token"
+            ],
+            headers: guangyaAccountHeaders()
+        )
+        guard let access = json?["access_token"] as? String, !access.isEmpty else { return nil }
+        let refresh = (json?["refresh_token"] as? String) ?? refreshToken
+        guangyaAccessToken = access
+        return (access, refresh)
+    }
+
+    /// 加载光鸭文件列表。access 过期时用 refresh 续一次再重试；
+    /// 返回非 nil 表示 token 有更新，界面要保存。
+    func loadGuangya(access: String, refresh: String, parentID: String = "") async -> (String, String)? {
+        loading = true
+        defer { loading = false }
+        var token = guangyaAccessToken.isEmpty ? access : guangyaAccessToken
+        var updated: (String, String)?
+        if token.isEmpty, let refreshed = await refreshGuangya(refreshToken: refresh) {
+            token = refreshed.0
+            updated = refreshed
+        }
+        guard !token.isEmpty else {
+            status = "光鸭还没登录，先用手机号验证码登录"
+            return updated
+        }
+        for attempt in 0..<2 {
+            do {
+                let list = try await postJSON(
+                    "https://api.guangyapan.com/userres/v1/file/get_file_list",
+                    body: [
+                        "parentId": parentID,
+                        "page": 0,
+                        "pageSize": 200,
+                        "orderBy": 3,
+                        "sortType": 1
+                    ],
+                    headers: [
+                        "Authorization": "Bearer \(token)",
+                        "Did": guangyaDeviceID(),
+                        "Dt": "4"
+                    ]
+                )
+                let data = (list["data"] as? [String: Any]) ?? [:]
+                let items = (data["list"] as? [[String: Any]])
+                    ?? (data["fileList"] as? [[String: Any]]) ?? []
+                if items.isEmpty, let error = guangyaError(list) {
+                    if attempt == 0, let refreshed = await refreshGuangya(refreshToken: refresh) {
+                        token = refreshed.0
+                        updated = refreshed
+                        continue
+                    }
+                    status = "光鸭加载失败：\(error)，重新验证码登录试试"
+                    return updated
+                }
+                files = items.map { item in
+                    CloudFile(
+                        id: (item["fileId"] as? String) ?? (item["id"] as? String) ?? UUID().uuidString,
+                        name: (item["fileName"] as? String) ?? (item["name"] as? String) ?? "未知",
+                        // resType == 2 是文件夹
+                        isFolder: ((item["resType"] as? NSNumber)?.intValue ?? 0) == 2,
+                        size: (item["fileSize"] as? NSNumber)?.int64Value
+                            ?? (item["size"] as? NSNumber)?.int64Value ?? 0
+                    )
+                }
+                status = files.isEmpty ? "这个文件夹是空的" : "共 \(files.count) 个文件，点歌曲直接播放"
+                return updated
+            } catch {
+                if attempt == 0, let refreshed = await refreshGuangya(refreshToken: refresh) {
+                    token = refreshed.0
+                    updated = refreshed
+                    continue
+                }
+                status = "光鸭加载失败：\(error.localizedDescription)"
+                return updated
+            }
+        }
+        return updated
+    }
+
+    func playGuangya(_ file: CloudFile, access: String) async {
+        status = "正在取播放地址：\(file.name)"
+        let token = guangyaAccessToken.isEmpty ? access : guangyaAccessToken
+        do {
+            let result = try await postJSON(
+                "https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url",
+                body: ["fileId": file.id],
+                headers: [
+                    "Authorization": "Bearer \(token)",
+                    "Did": guangyaDeviceID(),
+                    "Dt": "4"
+                ]
+            )
+            let data = (result["data"] as? [String: Any]) ?? [:]
+            let urlString = (data["signedURL"] as? String) ?? (data["downloadUrl"] as? String) ?? ""
+            guard let url = URL(string: urlString), !urlString.isEmpty else {
+                status = "光鸭取不到播放地址：\(guangyaError(result) ?? "返回为空")"
+                return
+            }
+            play(url: url, name: file.name)
+        } catch {
+            status = "播放失败：\(error.localizedDescription)"
+        }
+    }
+
     private func play(url: URL, name: String, cookie: String? = nil) {
         let asset: AVURLAsset
         if let cookie {
@@ -211,6 +485,8 @@ struct CloudDriveView: View {
     @AppStorage("beans.cloud.baiduCookie") private var baiduCookie = ""
     @AppStorage("beans.cloud.guangyaAccess") private var guangyaAccess = ""
     @AppStorage("beans.cloud.guangyaRefresh") private var guangyaRefresh = ""
+    @AppStorage("beans.cloud.guangyaPhone") private var guangyaPhone = ""
+    @State private var guangyaCode = ""
     @State private var folderStack: [CloudFile] = []
 
     var body: some View {
@@ -244,11 +520,38 @@ struct CloudDriveView: View {
                             Task { await store.loadBaidu(cookie: baiduCookie.trimmingCharacters(in: .whitespacesAndNewlines)) }
                         }
                     case .guangya:
-                        TextField("光鸭 access_token", text: $guangyaAccess)
+                        if !guangyaAccess.isEmpty || !guangyaRefresh.isEmpty {
+                            Button("连接光鸭云盘（已登录）") {
+                                folderStack = []
+                                Task {
+                                    if let updated = await store.loadGuangya(access: guangyaAccess, refresh: guangyaRefresh) {
+                                        guangyaAccess = updated.0
+                                        guangyaRefresh = updated.1
+                                    }
+                                }
+                            }
+                        }
+                        TextField("手机号", text: $guangyaPhone)
+                            .keyboardType(.phonePad)
                             .autocorrectionDisabled()
-                        TextField("光鸭 refresh_token", text: $guangyaRefresh)
+                        Button("发送验证码") {
+                            Task { await store.sendGuangyaCode(phone: guangyaPhone) }
+                        }
+                        TextField("短信验证码", text: $guangyaCode)
+                            .keyboardType(.numberPad)
                             .autocorrectionDisabled()
-                        Text("光鸭凭据已保存，文件列表接口还在联调，下一版接上。")
+                        Button("验证码登录") {
+                            folderStack = []
+                            Task {
+                                if let tokens = await store.loginGuangya(phone: guangyaPhone, code: guangyaCode) {
+                                    guangyaAccess = tokens.0
+                                    guangyaRefresh = tokens.1
+                                    guangyaCode = ""
+                                    _ = await store.loadGuangya(access: tokens.0, refresh: tokens.1)
+                                }
+                            }
+                        }
+                        Text("不用粘 token：填手机号发验证码，收到短信填进来登录就行，登录状态会保存。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -274,6 +577,11 @@ struct CloudDriveView: View {
                                     await store.loadAliyun(refreshToken: aliyunRefresh, folderID: parent?.id ?? "root")
                                 } else if provider == .baidu {
                                     await store.goUpBaidu(cookie: baiduCookie)
+                                } else if provider == .guangya {
+                                    if let updated = await store.loadGuangya(access: guangyaAccess, refresh: guangyaRefresh, parentID: parent?.id ?? "") {
+                                        guangyaAccess = updated.0
+                                        guangyaRefresh = updated.1
+                                    }
                                 }
                             }
                         }
@@ -287,6 +595,11 @@ struct CloudDriveView: View {
                                         await store.loadAliyun(refreshToken: aliyunRefresh, folderID: file.id)
                                     } else if provider == .baidu {
                                         await store.loadBaidu(cookie: baiduCookie, path: file.id)
+                                    } else if provider == .guangya {
+                                        if let updated = await store.loadGuangya(access: guangyaAccess, refresh: guangyaRefresh, parentID: file.id) {
+                                            guangyaAccess = updated.0
+                                            guangyaRefresh = updated.1
+                                        }
                                     }
                                 }
                             } else {
@@ -295,6 +608,8 @@ struct CloudDriveView: View {
                                         await store.playAliyun(file)
                                     } else if provider == .baidu {
                                         await store.playBaidu(file, cookie: baiduCookie)
+                                    } else if provider == .guangya {
+                                        await store.playGuangya(file, access: guangyaAccess)
                                     }
                                 }
                             }
