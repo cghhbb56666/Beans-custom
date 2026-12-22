@@ -1,24 +1,43 @@
 import SwiftUI
 import AVFoundation
+import WebKit
+import UIKit
+import CoreImage
 
-// MARK: - 网盘音乐（参考 Aloha：阿里云盘 / 百度网盘 / 光鸭云盘）
-// 阿里云盘：填 refresh_token（扫码登录后从 alipan 网页版获取），可浏览文件夹、点歌直接播放。
-// 百度网盘：填 Cookie（需含 BDUSS），可浏览文件夹、点歌尝试取直链播放。
-// 光鸭云盘：手机号验证码登录（captcha/init → 发验证码 → verify → signin），
-// 登录后保存 access_token / refresh_token，可浏览文件夹、点歌直接播放。
+// MARK: - 网盘音乐（参考 Aloha：阿里云盘 / 百度网盘 / 光鸭云盘 / 115 / 123）
+// 登录方式（官方只给光鸭留了第三方短信验证码接口，其余用最省事的官方方式，
+// 登录一次自动保存，不用粘 token；粘贴入口保留作备用）：
+// - 光鸭云盘：手机号短信验证码登录。
+// - 123云盘：手机号 + 密码登录（login.123pan.com sign_in）。
+// - 阿里云盘 / 115网盘：扫码登录，二维码可存相册，再用对应 App 从相册扫，本机完成。
+// - 百度网盘：打开官方登录页（里面可短信验证码登录），登完自动保存 Cookie。
 
 struct CloudFile: Identifiable {
     let id: String
     let name: String
     let isFolder: Bool
     let size: Int64
+    var etag: String = ""
+    var s3keyFlag: String = ""
+    var pickCode: String = ""
 }
 
 enum CloudProvider: String, CaseIterable, Identifiable {
     case aliyun = "阿里云盘"
     case baidu = "百度网盘"
     case guangya = "光鸭云盘"
+    case pan115 = "115网盘"
+    case pan123 = "123云盘"
     var id: String { rawValue }
+    var shortName: String {
+        switch self {
+        case .aliyun: return "阿里"
+        case .baidu: return "百度"
+        case .guangya: return "光鸭"
+        case .pan115: return "115"
+        case .pan123: return "123"
+        }
+    }
 }
 
 @MainActor
@@ -27,6 +46,8 @@ final class CloudDriveStore: ObservableObject {
     @Published var status = ""
     @Published var loading = false
     @Published var playingName = ""
+    @Published var qrImage: UIImage?
+    @Published var qrHint = ""
 
     private var player: AVPlayer?
     private var aliyunAccessToken = ""
@@ -45,6 +66,48 @@ final class CloudDriveStore: ObservableObject {
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, _) = try await URLSession.shared.data(for: req)
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    private func getJSON(_ urlString: String, headers: [String: String] = [:]) async throws -> [String: Any] {
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, _) = try await URLSession.shared.data(for: req)
+        return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    /// 表单 POST，返回 (JSON, 响应头)，扫码登录要从响应头拿 Cookie。
+    private func postForm(_ urlString: String, fields: [String: String], headers: [String: String] = [:]) async throws -> ([String: Any], [AnyHashable: Any]) {
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let body = fields.map { key, value in
+            "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? value)"
+        }.joined(separator: "&")
+        req.httpBody = body.data(using: .utf8)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let headerFields = (response as? HTTPURLResponse)?.allHeaderFields ?? [:]
+        return (json, headerFields)
+    }
+
+    private func makeQRImage(_ text: String) -> UIImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
+    func saveQRToPhotos() {
+        guard let qrImage else { return }
+        UIImageWriteToSavedPhotosAlbum(qrImage, nil, nil, nil)
+        status = "二维码已存相册：打开对应网盘 App，扫一扫里选从相册扫描这张图，确认登录后回这里等几秒"
     }
 
     // MARK: 阿里云盘
@@ -458,6 +521,310 @@ final class CloudDriveStore: ObservableObject {
         }
     }
 
+
+    // MARK: 阿里云盘扫码登录
+    /// 生成二维码并轮询，成功返回 refresh_token。用户可用阿里云盘 App 扫，
+    /// 或先存相册再从相册扫。
+    func loginAliyunQR() async -> String? {
+        loading = true
+        defer { loading = false }
+        do {
+            let gen = try await getJSON(
+                "https://passport.aliyundrive.com/newlogin/qrcode/generate.do?appName=aliyun_drive&fromSite=52",
+                headers: ["Referer": "https://www.alipan.com/"]
+            )
+            let data = ((gen["content"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+            guard let t = data["t"] as? String,
+                  let ck = data["ck"] as? String,
+                  let codeContent = data["codeContent"] as? String else {
+                status = "阿里云盘二维码生成失败，稍后再试"
+                return nil
+            }
+            qrImage = makeQRImage(codeContent)
+            qrHint = "用阿里云盘 App 扫码，或点「保存二维码到相册」后在阿里云盘 App 里从相册扫"
+            status = "等待扫码确认…（二维码约 2 分钟有效）"
+            for _ in 0..<60 {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                let (query, _) = try await postForm(
+                    "https://passport.aliyundrive.com/newlogin/qrcode/query.do",
+                    fields: [
+                        "t": t, "ck": ck, "appName": "aliyun_drive",
+                        "appEntrance": "web", "isMobile": "false",
+                        "lang": "zh_CN", "returnUrl": "", "fromSite": "52"
+                    ],
+                    headers: ["Referer": "https://www.alipan.com/"]
+                )
+                let qData = ((query["content"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+                let qrStatus = (qData["qrCodeStatus"] as? String) ?? ""
+                if qrStatus == "CONFIRMED" {
+                    if let bizExt = qData["bizExt"] as? String,
+                       let decoded = Data(base64Encoded: bizExt),
+                       let obj = try? JSONSerialization.jsonObject(with: decoded) as? [String: Any],
+                       let result = obj["pds_login_result"] as? [String: Any],
+                       let refresh = result["refreshToken"] as? String, !refresh.isEmpty {
+                        qrImage = nil
+                        aliyunAccessToken = ""
+                        status = "阿里云盘登录成功，正在加载文件…"
+                        return refresh
+                    }
+                    status = "扫码已确认但没拿到登录凭据，再试一次"
+                    return nil
+                }
+                if qrStatus == "EXPIRED" || qrStatus == "CANCELED" {
+                    status = "二维码已过期，重新点扫码登录"
+                    qrImage = nil
+                    return nil
+                }
+            }
+            status = "等太久了，二维码可能已过期，重新扫码"
+            qrImage = nil
+            return nil
+        } catch {
+            status = "阿里云盘扫码登录失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    // MARK: 115网盘（扫码登录）
+    func login115QR() async -> String? {
+        loading = true
+        defer { loading = false }
+        do {
+            let token = try await getJSON("https://qrcodeapi.115.com/api/1.0/web/1.0/token/")
+            let data = (token["data"] as? [String: Any]) ?? [:]
+            guard let uid = data["uid"] as? String,
+                  let time = (data["time"] as? NSNumber)?.stringValue ?? (data["time"] as? String),
+                  let sign = data["sign"] as? String,
+                  let qrcode = data["qrcode"] as? String else {
+                status = "115 二维码生成失败，稍后再试"
+                return nil
+            }
+            qrImage = makeQRImage(qrcode)
+            qrHint = "用 115 App 扫码，或点「保存二维码到相册」后在 115 App 里从相册扫"
+            status = "等待扫码确认…（二维码约 2 分钟有效）"
+            for _ in 0..<60 {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                let statusJSON = try await getJSON(
+                    "https://qrcodeapi.115.com/get/status/?uid=\(uid)&time=\(time)&sign=\(sign)"
+                )
+                let sData = (statusJSON["data"] as? [String: Any]) ?? [:]
+                let code = (sData["status"] as? NSNumber)?.intValue ?? 0
+                if code == 2 {
+                    let (login, headers) = try await postForm(
+                        "https://passportapi.115.com/app/1.0/web/1.0/login/qrcode/",
+                        fields: ["uid": uid]
+                    )
+                    var cookie = ""
+                    if let setCookie = headers["Set-Cookie"] as? String, setCookie.contains("UID=") {
+                        cookie = setCookie
+                    }
+                    if cookie.isEmpty, let cookieDict = (login["data"] as? [String: Any])?["cookie"] as? [String: Any] {
+                        cookie = cookieDict.compactMap { key, value in
+                            (value as? String).map { "\(key)=\($0)" }
+                        }.joined(separator: "; ")
+                    }
+                    guard cookie.contains("UID=") else {
+                        status = "115 扫码已确认但没拿到登录凭据，再试一次"
+                        return nil
+                    }
+                    qrImage = nil
+                    status = "115 登录成功，正在加载文件…"
+                    return cookie
+                }
+                if code == -1 || code == -2 {
+                    status = "二维码已过期或已取消，重新点扫码登录"
+                    qrImage = nil
+                    return nil
+                }
+            }
+            status = "等太久了，二维码可能已过期，重新扫码"
+            qrImage = nil
+            return nil
+        } catch {
+            status = "115 扫码登录失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func load115(cookie: String, folderID: String = "0") async {
+        loading = true
+        defer { loading = false }
+        let url = "https://webapi.115.com/files?aid=1&cid=\(folderID)&o=user_ptime&asc=1&offset=0&show_dir=1&limit=200&code=&scid=&snap=0&natsort=1&record_open_time=1&count_folders=1&format=json"
+        do {
+            let json = try await getJSON(url, headers: ["Cookie": cookie])
+            guard ((json["state"] as? NSNumber)?.boolValue ?? false) else {
+                status = "115 登录可能已失效，重新扫码登录"
+                return
+            }
+            let items = (json["data"] as? [[String: Any]]) ?? []
+            files = items.map { item in
+                let fid = item["fid"] as? String
+                return CloudFile(
+                    id: fid ?? (item["cid"] as? String) ?? UUID().uuidString,
+                    name: (item["n"] as? String) ?? "未知",
+                    isFolder: fid == nil,
+                    size: (item["s"] as? NSNumber)?.int64Value ?? 0,
+                    pickCode: (item["pc"] as? String) ?? ""
+                )
+            }
+            status = files.isEmpty ? "这个文件夹是空的" : "共 \(files.count) 个文件，点歌曲直接播放"
+        } catch {
+            status = "115 加载失败：\(error.localizedDescription)"
+        }
+    }
+
+    func play115(_ file: CloudFile, cookie: String) async {
+        status = "正在取播放地址：\(file.name)"
+        do {
+            let json = try await getJSON(
+                "https://webapi.115.com/files/download?pickcode=\(file.pickCode)",
+                headers: ["Cookie": cookie]
+            )
+            guard let urlString = json["file_url"] as? String,
+                  let url = URL(string: urlString), !urlString.isEmpty else {
+                status = "115 取不到播放地址，可能需要会员或文件受限"
+                return
+            }
+            play(url: url, name: file.name, cookie: cookie)
+        } catch {
+            status = "播放失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: 123云盘（手机号 + 密码登录）
+    private func crc32(_ text: String) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in text.utf8 {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (0 &- (crc & 1)))
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    /// 123 每个请求 URL 都要带 crc32 签名（与 AList/OpenList 驱动一致）。
+    private func pan123SignedURL(_ path: String) -> String {
+        let table: [Character] = ["a", "d", "e", "f", "g", "h", "l", "m", "y", "i", "j", "n", "o", "p", "k", "q", "r", "s", "t", "u", "b", "c", "v", "w", "s", "z"]
+        let now = Date().addingTimeInterval(8 * 3600)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: now)
+        let nowStr = String(format: "%04d%02d%02d%02d%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
+        let mapped = String(nowStr.map { ch -> Character in
+            guard let digit = ch.wholeNumberValue, digit < table.count else { return ch }
+            return table[digit]
+        })
+        let timeSign = String(crc32(mapped))
+        let timestamp = String(Int(Date().timeIntervalSince1970) + 8 * 3600)
+        let random = String(Int.random(in: 0...10_000_000))
+        let dataSign = String(crc32([timestamp, random, path, "web", "3", timeSign].joined(separator: "|")))
+        return "https://yun.123pan.com/b/api\(path)?\(timeSign)=\(timestamp)-\(random)-\(dataSign)"
+    }
+
+    private func pan123Headers(_ token: String) -> [String: String] {
+        [
+            "Authorization": "Bearer \(token)",
+            "Origin": "https://yun.123pan.com",
+            "Referer": "https://yun.123pan.com/",
+            "platform": "web",
+            "app-version": "3"
+        ]
+    }
+
+    func login123(phone: String, password: String) async -> String? {
+        let account = phone.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !account.isEmpty, !password.isEmpty else {
+            status = "先填 123 的手机号和密码"
+            return nil
+        }
+        loading = true
+        defer { loading = false }
+        do {
+            let body: [String: Any] = account.contains("@")
+                ? ["mail": account, "password": password, "type": 2]
+                : ["passport": account, "password": password, "remember": true]
+            let json = try await postJSON(
+                "https://login.123pan.com/api/user/sign_in",
+                body: body,
+                headers: [
+                    "Origin": "https://yun.123pan.com",
+                    "Referer": "https://yun.123pan.com/",
+                    "platform": "web",
+                    "app-version": "3"
+                ]
+            )
+            guard ((json["code"] as? NSNumber)?.intValue ?? 0) == 200,
+                  let token = (json["data"] as? [String: Any])?["token"] as? String,
+                  !token.isEmpty else {
+                status = "123 登录失败：\((json["message"] as? String) ?? "账号或密码不对")"
+                return nil
+            }
+            status = "123 登录成功，正在加载文件…"
+            return token
+        } catch {
+            status = "123 登录失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func load123(token: String, parentID: String = "0") async {
+        loading = true
+        defer { loading = false }
+        let query = "&driveId=0&limit=100&next=0&orderBy=file_name&orderDirection=asc&parentFileId=\(parentID)&trashed=false&SearchData=&Page=1&OnlyLookAbnormalFile=0&event=homeListFile&operateType=4&inDirectSpace=false"
+        do {
+            let json = try await getJSON(pan123SignedURL("/file/list/new") + query, headers: pan123Headers(token))
+            guard ((json["code"] as? NSNumber)?.intValue ?? -1) == 0 else {
+                status = "123 加载失败：\((json["message"] as? String) ?? "登录可能已失效，重新登录")"
+                return
+            }
+            let items = ((json["data"] as? [String: Any])?["InfoList"] as? [[String: Any]]) ?? []
+            files = items.map { item in
+                CloudFile(
+                    id: String((item["FileId"] as? NSNumber)?.int64Value ?? 0),
+                    name: (item["FileName"] as? String) ?? "未知",
+                    isFolder: ((item["Type"] as? NSNumber)?.intValue ?? 0) == 1,
+                    size: (item["Size"] as? NSNumber)?.int64Value ?? 0,
+                    etag: (item["Etag"] as? String) ?? "",
+                    s3keyFlag: (item["S3KeyFlag"] as? String) ?? ""
+                )
+            }
+            status = files.isEmpty ? "这个文件夹是空的" : "共 \(files.count) 个文件，点歌曲直接播放"
+        } catch {
+            status = "123 加载失败：\(error.localizedDescription)"
+        }
+    }
+
+    func play123(_ file: CloudFile, token: String) async {
+        status = "正在取播放地址：\(file.name)"
+        do {
+            let json = try await postJSON(
+                pan123SignedURL("/file/download_info"),
+                body: [
+                    "driveId": 0, "etag": file.etag,
+                    "fileId": Int64(file.id) ?? 0, "fileName": file.name,
+                    "s3keyFlag": file.s3keyFlag, "size": file.size, "type": 2
+                ],
+                headers: pan123Headers(token)
+            )
+            var urlString = ((json["data"] as? [String: Any])?["DownloadUrl"] as? String) ?? ""
+            if let comps = URLComponents(string: urlString),
+               let params = comps.queryItems?.first(where: { $0.name == "params" })?.value,
+               let decoded = Data(base64Encoded: params),
+               let decodedString = String(data: decoded, encoding: .utf8),
+               decodedString.hasPrefix("http") {
+                urlString = decodedString
+            }
+            guard let url = URL(string: urlString), !urlString.isEmpty else {
+                status = "123 取不到播放地址：\((json["message"] as? String) ?? "返回为空")"
+                return
+            }
+            play(url: url, name: file.name)
+        } catch {
+            status = "播放失败：\(error.localizedDescription)"
+        }
+    }
+
     private func play(url: URL, name: String, cookie: String? = nil) {
         let asset: AVURLAsset
         if let cookie {
@@ -487,6 +854,11 @@ struct CloudDriveView: View {
     @AppStorage("beans.cloud.guangyaRefresh") private var guangyaRefresh = ""
     @AppStorage("beans.cloud.guangyaPhone") private var guangyaPhone = ""
     @State private var guangyaCode = ""
+    @AppStorage("beans.cloud.pan115Cookie") private var pan115Cookie = ""
+    @AppStorage("beans.cloud.pan123Token") private var pan123Token = ""
+    @AppStorage("beans.cloud.pan123Phone") private var pan123Phone = ""
+    @State private var pan123Password = ""
+    @State private var showBaiduLogin = false
     @State private var folderStack: [CloudFile] = []
 
     var body: some View {
@@ -494,31 +866,50 @@ struct CloudDriveView: View {
             List {
                 Section {
                     Picker("网盘", selection: $provider) {
-                        ForEach(CloudProvider.allCases) { Text($0.rawValue).tag($0) }
+                        ForEach(CloudProvider.allCases) { Text($0.shortName).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: provider) { _, _ in
                         store.files = []
                         folderStack = []
                         store.status = ""
+                        store.qrImage = nil
                     }
                 }
                 Section("登录") {
                     switch provider {
                     case .aliyun:
-                        TextField("粘贴阿里云盘 refresh_token", text: $aliyunRefresh)
-                            .autocorrectionDisabled()
-                        Button("连接阿里云盘") {
-                            folderStack = []
-                            Task { await store.loadAliyun(refreshToken: aliyunRefresh.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                        if !aliyunRefresh.isEmpty {
+                            Button("连接阿里云盘（已登录）") {
+                                folderStack = []
+                                Task { await store.loadAliyun(refreshToken: aliyunRefresh.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                            }
                         }
+                        Button("扫码登录阿里云盘") {
+                            folderStack = []
+                            Task {
+                                if let refresh = await store.loginAliyunQR() {
+                                    aliyunRefresh = refresh
+                                    await store.loadAliyun(refreshToken: refresh)
+                                }
+                            }
+                        }
+                        Text("阿里官方不开放短信验证码给第三方，扫码最省事：二维码出来后可存相册，再用阿里云盘 App 从相册扫，登录一次自动保存。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     case .baidu:
-                        TextField("粘贴百度网盘 Cookie（含 BDUSS）", text: $baiduCookie)
-                            .autocorrectionDisabled()
-                        Button("连接百度网盘") {
-                            folderStack = []
-                            Task { await store.loadBaidu(cookie: baiduCookie.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                        if !baiduCookie.isEmpty {
+                            Button("连接百度网盘（已登录）") {
+                                folderStack = []
+                                Task { await store.loadBaidu(cookie: baiduCookie.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                            }
                         }
+                        Button("打开百度官方登录页（可短信验证码登录）") {
+                            showBaiduLogin = true
+                        }
+                        Text("在官方页里选短信验证码登录，登完点右上角「保存登录」，以后不用再登。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     case .guangya:
                         if !guangyaAccess.isEmpty || !guangyaRefresh.isEmpty {
                             Button("连接光鸭云盘（已登录）") {
@@ -554,6 +945,65 @@ struct CloudDriveView: View {
                         Text("不用粘 token：填手机号发验证码，收到短信填进来登录就行，登录状态会保存。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                    case .pan115:
+                        if !pan115Cookie.isEmpty {
+                            Button("连接 115 网盘（已登录）") {
+                                folderStack = []
+                                Task { await store.load115(cookie: pan115Cookie) }
+                            }
+                        }
+                        Button("扫码登录 115 网盘") {
+                            folderStack = []
+                            Task {
+                                if let cookie = await store.login115QR() {
+                                    pan115Cookie = cookie
+                                    await store.load115(cookie: cookie)
+                                }
+                            }
+                        }
+                        Text("115 官方不开放短信验证码给第三方，扫码最省事：二维码出来后可存相册，再用 115 App 从相册扫，登录一次自动保存。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    case .pan123:
+                        if !pan123Token.isEmpty {
+                            Button("连接 123 云盘（已登录）") {
+                                folderStack = []
+                                Task { await store.load123(token: pan123Token) }
+                            }
+                        }
+                        TextField("手机号", text: $pan123Phone)
+                            .keyboardType(.phonePad)
+                            .autocorrectionDisabled()
+                        SecureField("123 云盘密码", text: $pan123Password)
+                        Button("登录 123 云盘") {
+                            folderStack = []
+                            Task {
+                                if let token = await store.login123(phone: pan123Phone, password: pan123Password) {
+                                    pan123Token = token
+                                    pan123Password = ""
+                                    await store.load123(token: token)
+                                }
+                            }
+                        }
+                        Text("123 官方不开放短信验证码给第三方，用手机号和密码登录一次，登录状态会保存，密码不保存。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let qrImage = store.qrImage {
+                        Image(uiImage: qrImage)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 240)
+                            .frame(maxWidth: .infinity)
+                        if !store.qrHint.isEmpty {
+                            Text(store.qrHint)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("保存二维码到相册") {
+                            store.saveQRToPhotos()
+                        }
                     }
                 }
                 if !store.status.isEmpty {
@@ -582,6 +1032,10 @@ struct CloudDriveView: View {
                                         guangyaAccess = updated.0
                                         guangyaRefresh = updated.1
                                     }
+                                } else if provider == .pan115 {
+                                    await store.load115(cookie: pan115Cookie, folderID: parent?.id ?? "0")
+                                } else if provider == .pan123 {
+                                    await store.load123(token: pan123Token, parentID: parent?.id ?? "0")
                                 }
                             }
                         }
@@ -600,6 +1054,10 @@ struct CloudDriveView: View {
                                             guangyaAccess = updated.0
                                             guangyaRefresh = updated.1
                                         }
+                                    } else if provider == .pan115 {
+                                        await store.load115(cookie: pan115Cookie, folderID: file.id)
+                                    } else if provider == .pan123 {
+                                        await store.load123(token: pan123Token, parentID: file.id)
                                     }
                                 }
                             } else {
@@ -610,6 +1068,10 @@ struct CloudDriveView: View {
                                         await store.playBaidu(file, cookie: baiduCookie)
                                     } else if provider == .guangya {
                                         await store.playGuangya(file, access: guangyaAccess)
+                                    } else if provider == .pan115 {
+                                        await store.play115(file, cookie: pan115Cookie)
+                                    } else if provider == .pan123 {
+                                        await store.play123(file, token: pan123Token)
                                     }
                                 }
                             }
@@ -628,6 +1090,13 @@ struct CloudDriveView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showBaiduLogin) {
+                BaiduLoginSheet { cookie in
+                    baiduCookie = cookie
+                    folderStack = []
+                    Task { await store.loadBaidu(cookie: cookie) }
+                }
+            }
             .navigationTitle("网盘音乐")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -636,4 +1105,64 @@ struct CloudDriveView: View {
             }
         }
     }
+}
+
+
+// MARK: - 百度官方登录页（里面可短信验证码登录，登完抓 Cookie 保存）
+struct BaiduLoginSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var onSaved: (String) -> Void
+    @State private var hint = "在下面官方页里登录（可短信验证码），登完点右上角「保存登录」"
+
+    var body: some View {
+        NavigationStack {
+            VStack {
+                Text(hint)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+                BaiduLoginWebView()
+            }
+            .navigationTitle("百度网盘登录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存登录") {
+                        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                            let wanted = cookies.filter {
+                                $0.domain.contains("baidu.com") && ["BDUSS", "STOKEN", "PTOKEN"].contains($0.name)
+                            }
+                            if wanted.contains(where: { $0.name == "BDUSS" }) {
+                                let cookie = wanted.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                                DispatchQueue.main.async {
+                                    onSaved(cookie)
+                                    dismiss()
+                                }
+                            } else {
+                                DispatchQueue.main.async {
+                                    hint = "还没检测到登录成功，先在下面登完（看到百度网盘首页）再点「保存登录」"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct BaiduLoginWebView: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView()
+        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        if let url = URL(string: "https://wappass.baidu.com/passport/?login&tpl=netdisk&u=https%3A%2F%2Fpan.baidu.com%2Fwap%2Fhome") {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
