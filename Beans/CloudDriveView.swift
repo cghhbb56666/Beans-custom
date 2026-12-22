@@ -71,6 +71,9 @@ final class CloudDriveStore: ObservableObject {
     private var player: AVPlayer?
     private var streamLoader: CloudStreamLoader?
     private var itemObserver: NSKeyValueObservation?
+    private var timeControlObserver: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
+    private var cloudActuallyPlaying = false
     private var aliyunAccessToken = ""
     private var aliyunDriveID = ""
     private var currentPath = "/"
@@ -263,7 +266,7 @@ final class CloudDriveStore: ObservableObject {
             // 走流式代理转发 Range 请求边下边播。
             play(url: url, name: file.name, headers: [
                 "Cookie": cookie,
-                "User-Agent": "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;",
+                "User-Agent": "pan.baidu.com",
                 "Referer": "https://pan.baidu.com/disk/home"
             ], size: file.size)
         } catch {
@@ -862,96 +865,355 @@ final class CloudDriveStore: ObservableObject {
     }
 
     private func play(url: URL, name: String, headers: [String: String]? = nil, size: Int64 = 0) {
+        // 先停掉上一首网盘播放，避免旧的流式请求继续占带宽
+        streamLoader?.cancelAll()
+        player?.pause()
+        cloudActuallyPlaying = false
         let asset: AVURLAsset
         if let headers, !headers.isEmpty {
             let loader = CloudStreamLoader(remoteURL: url, headers: headers, fileSize: size, fileName: name)
+            loader.onProgress = { [weak self] received in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.cloudActuallyPlaying, self.playingName == name else { return }
+                    let kb = max(1, received / 1024)
+                    self.status = "缓冲中：\(name)（已收到 \(kb) KB，百度限速时要等几秒）"
+                }
+            }
+            loader.onError = { [weak self] message in
+                Task { @MainActor [weak self] in
+                    guard let self, self.playingName == name else { return }
+                    self.status = "播放失败：\(message)"
+                }
+            }
             streamLoader = loader
             var comps = URLComponents()
             comps.scheme = "cloudstream"
             comps.host = "file"
             comps.percentEncodedPath = "/" + (name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "audio.flac")
-            asset = AVURLAsset(url: comps.url ?? url)
+            asset = AVURLAsset(url: comps.url ?? url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
             asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "beans.cloud.stream"))
         } else {
             streamLoader = nil
             asset = AVURLAsset(url: url)
         }
+        // 网盘播放也要激活音频会话，否则可能显示播放却没声音
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 8
         itemObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            guard item.status == .failed else { return }
-            let message = item.error?.localizedDescription ?? "未知错误"
-            Task { @MainActor [weak self] in
-                self?.playingName = ""
-                self?.status = "播放失败：\(message)"
+            if item.status == .failed {
+                let message = item.error?.localizedDescription ?? "未知错误"
+                Task { @MainActor [weak self] in
+                    guard let self, self.playingName == name else { return }
+                    self.playingName = ""
+                    self.cloudActuallyPlaying = false
+                    if !self.status.hasPrefix("播放失败") {
+                        self.status = "播放失败：\(message)"
+                    }
+                }
             }
         }
-        player = AVPlayer(playerItem: item)
-        player?.play()
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.playingName = ""
+                self?.cloudActuallyPlaying = false
+                self?.status = "播放结束：\(name)"
+            }
+        }
+        let newPlayer = AVPlayer(playerItem: item)
+        player = newPlayer
+        // 没真正出声前只显示缓冲中，不再假装正在播放
+        timeControlObserver = newPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let playing = player.timeControlStatus == .playing
+            Task { @MainActor [weak self] in
+                guard let self, self.playingName == name else { return }
+                self.cloudActuallyPlaying = playing
+                self.status = playing ? "正在播放：\(name)" : "缓冲中：\(name)（百度限速时要等几秒）"
+            }
+        }
         playingName = name
-        status = "正在播放：\(name)"
+        status = "缓冲中：\(name)（百度限速时要等几秒）"
+        newPlayer.play()
     }
 
     func stop() {
         player?.pause()
+        streamLoader?.cancelAll()
+        streamLoader = nil
+        cloudActuallyPlaying = false
         playingName = ""
+        status = "已停止播放"
     }
 }
 
 
 // MARK: - 流式代理（百度等要带 Cookie/UA 的直链，AVPlayer 直连播不了）
-// 自定义 scheme 拦截 AVPlayer 的 Range 请求，带上请求头转发给网盘直链，边下边播。
-final class CloudStreamLoader: NSObject, AVAssetResourceLoaderDelegate {
+// 自定义 scheme 拦截 AVPlayer 的 Range 请求，带上请求头转发给网盘直链。
+// 关键：数据一到就喂给 AVPlayer（边下边播），不能等整段下载完再 respond——
+// 百度限速时等 4MB/整首下完会长时间显示播放却没声音。
+final class CloudStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate {
     private let remoteURL: URL
     private let headers: [String: String]
     private let fileSize: Int64
     private let fileName: String
+    var onProgress: ((Int64) -> Void)?
+    var onError: ((String) -> Void)?
+
+    private final class Context {
+        let request: AVAssetResourceLoadingRequest
+        let offset: Int64
+        let wanted: Int64
+        var received: Int64 = 0
+        var skip: Int64 = 0
+        var task: URLSessionDataTask?
+        var attempts = 0
+        var receivedAtTaskStart: Int64 = 0
+        var cancelled = false
+        var httpCode = 0
+        init(request: AVAssetResourceLoadingRequest, offset: Int64, wanted: Int64) {
+            self.request = request
+            self.offset = offset
+            self.wanted = wanted
+        }
+    }
+
+    private let lock = NSLock()
+    private var contexts: [Int: Context] = [:]
+    private var session: URLSession?
+    private var totalResponded: Int64 = 0
+    private var lastProgressNotice: Int64 = 0
+    private var errorNotified = false
+    private var invalidated = false
 
     init(remoteURL: URL, headers: [String: String], fileSize: Int64, fileName: String) {
         self.remoteURL = remoteURL
         self.headers = headers
         self.fileSize = fileSize
         self.fileName = fileName
+        super.init()
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.httpMaximumConnectionsPerHost = 4
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    }
+
+    func cancelAll() {
+        lock.lock()
+        invalidated = true
+        let all = Array(contexts.values)
+        contexts.removeAll()
+        let currentSession = session
+        session = nil
+        lock.unlock()
+        for context in all {
+            context.cancelled = true
+            context.task?.cancel()
+        }
+        currentSession?.invalidateAndCancel()
+    }
+
+    private var contentType: String {
+        switch (fileName as NSString).pathExtension.lowercased() {
+        case "flac": return "org.xiph.flac"
+        case "mp3": return "public.mp3"
+        case "m4a", "aac": return "public.aac-audio"
+        case "wav": return "com.microsoft.waveform-audio"
+        case "ogg": return "org.xiph.ogg-audio"
+        case "ape": return "public.audio"
+        default:
+            let ext = (fileName as NSString).pathExtension.lowercased()
+            if let type = UTType(filenameExtension: ext), !type.identifier.hasPrefix("dyn.") {
+                return type.identifier
+            }
+            return "public.audio"
+        }
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
-        Task { await self.handle(loadingRequest) }
+        guard let dataRequest = loadingRequest.dataRequest else { return false }
+        let offset = dataRequest.requestedOffset
+        let wanted: Int64
+        if dataRequest.requestsAllDataToEndOfResource {
+            wanted = fileSize > offset ? fileSize - offset : Int64.max / 4
+        } else {
+            wanted = Int64(dataRequest.requestedLength)
+        }
+        // 先把类型/总长度告诉 AVPlayer，它才能开始解码判断
+        if let info = loadingRequest.contentInformationRequest {
+            info.contentType = contentType
+            if fileSize > 0 { info.contentLength = fileSize }
+            info.isByteRangeAccessSupported = true
+        }
+        let context = Context(request: loadingRequest, offset: offset, wanted: wanted)
+        startTask(context)
         return true
     }
 
-    private func handle(_ loadingRequest: AVAssetResourceLoadingRequest) async {
-        let dataRequest = loadingRequest.dataRequest
-        let offset = max(dataRequest?.currentOffset ?? 0, dataRequest?.requestedOffset ?? 0)
-        // 单次最多拉 4MB，AVPlayer 会自己续请求下一段
-        let wanted = dataRequest?.requestedLength ?? 0
-        let length = min(max(wanted, 1), 4 * 1024 * 1024)
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        didCancel loadingRequest: AVAssetResourceLoadingRequest) {
+        lock.lock()
+        let matched = contexts.values.filter { $0.request === loadingRequest }
+        for context in matched {
+            context.cancelled = true
+            context.task?.cancel()
+            if let task = context.task { contexts.removeValue(forKey: task.taskIdentifier) }
+        }
+        lock.unlock()
+    }
+
+    private func startTask(_ context: Context) {
+        lock.lock()
+        if invalidated || context.cancelled {
+            lock.unlock()
+            return
+        }
+        let currentSession = session
+        lock.unlock()
+        guard let currentSession else { return }
+        let taskOffset = context.offset + context.received
+        let remaining = context.wanted - context.received
+        guard remaining > 0 else {
+            context.request.finishLoading()
+            return
+        }
+        // 单个网络请求最多拉 8MB，拉完自动续下一段；数据到达即转发，不等整段
+        let chunk = min(remaining, 8 * 1024 * 1024)
         var req = URLRequest(url: remoteURL)
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        req.setValue("bytes=\(offset)-\(offset + Int64(length) - 1)", forHTTPHeaderField: "Range")
-        do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            let http = response as? HTTPURLResponse
-            let code = http?.statusCode ?? 0
-            guard code == 200 || code == 206, !data.isEmpty else {
-                loadingRequest.finishLoading(with: URLError(.badServerResponse))
+        if chunk >= Int64.max / 8 {
+            req.setValue("bytes=\(taskOffset)-", forHTTPHeaderField: "Range")
+        } else {
+            req.setValue("bytes=\(taskOffset)-\(taskOffset + chunk - 1)", forHTTPHeaderField: "Range")
+        }
+        context.skip = 0
+        context.httpCode = 0
+        context.receivedAtTaskStart = context.received
+        let task = currentSession.dataTask(with: req)
+        context.task = task
+        lock.lock()
+        contexts[task.taskIdentifier] = context
+        lock.unlock()
+        task.resume()
+    }
+
+    private func context(for task: URLSessionTask) -> Context? {
+        lock.lock()
+        defer { lock.unlock() }
+        return contexts[task.taskIdentifier]
+    }
+
+    private func notifyError(_ message: String) {
+        lock.lock()
+        let shouldNotify = !errorNotified
+        errorNotified = true
+        lock.unlock()
+        if shouldNotify { onError?(message) }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let context = context(for: dataTask) else {
+            completionHandler(.cancel)
+            return
+        }
+        let http = response as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
+        context.httpCode = code
+        guard code == 200 || code == 206 else {
+            completionHandler(.cancel)
+            lock.lock()
+            contexts.removeValue(forKey: dataTask.taskIdentifier)
+            lock.unlock()
+            notifyError("网盘直链返回 HTTP \(code)，可能登录失效或直链受限，重新登录百度再试")
+            context.request.finishLoading(with: NSError(
+                domain: "BeansCloud", code: code,
+                userInfo: [NSLocalizedDescriptionKey: "网盘直链返回 HTTP \(code)"]))
+            return
+        }
+        let taskOffset = context.offset + context.received
+        if code == 200, taskOffset > 0 {
+            // 服务端忽略 Range 返回整文件：跳过前面不需要的字节
+            context.skip = taskOffset
+        }
+        if let info = context.request.contentInformationRequest {
+            info.contentType = contentType
+            var total = fileSize
+            if total <= 0, let range = http?.value(forHTTPHeaderField: "Content-Range"),
+               let slash = range.lastIndex(of: "/"), let parsed = Int64(range[range.index(after: slash)...]) {
+                total = parsed
+            }
+            if total <= 0, code == 200, response.expectedContentLength > 0 {
+                total = response.expectedContentLength
+            }
+            if total > 0 { info.contentLength = total }
+            info.isByteRangeAccessSupported = true
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let context = context(for: dataTask), !context.cancelled else { return }
+        var chunk = data
+        if context.skip > 0 {
+            if Int64(chunk.count) <= context.skip {
+                context.skip -= Int64(chunk.count)
                 return
             }
-            if let info = loadingRequest.contentInformationRequest {
-                let ext = (fileName as NSString).pathExtension.lowercased()
-                info.contentType = UTType(filenameExtension: ext)?.identifier
-                    ?? (ext == "flac" ? "org.xiph.flac" : "public.audio")
-                var total = fileSize
-                if total <= 0, let range = http?.value(forHTTPHeaderField: "Content-Range"),
-                   let slash = range.lastIndex(of: "/"), let parsed = Int64(range[range.index(after: slash)...]) {
-                    total = parsed
-                }
-                if total > 0 { info.contentLength = total }
-                info.isByteRangeAccessSupported = true
-            }
-            dataRequest?.respond(with: data)
-            loadingRequest.finishLoading()
-        } catch {
-            loadingRequest.finishLoading(with: error)
+            chunk = chunk.dropFirst(Int(context.skip))
+            context.skip = 0
+        }
+        let remaining = context.wanted - context.received
+        guard remaining > 0 else { return }
+        if Int64(chunk.count) > remaining {
+            chunk = chunk.prefix(Int(remaining))
+        }
+        context.request.dataRequest?.respond(with: chunk)
+        context.received += Int64(chunk.count)
+        lock.lock()
+        totalResponded += Int64(chunk.count)
+        let shouldNotify = lastProgressNotice == 0 || totalResponded - lastProgressNotice >= 1024 * 1024
+        if shouldNotify { lastProgressNotice = totalResponded }
+        let total = totalResponded
+        lock.unlock()
+        if shouldNotify { onProgress?(total) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let context = context(for: task) else { return }
+        lock.lock()
+        contexts.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        if context.cancelled || invalidated { return }
+        if context.received >= context.wanted {
+            context.request.finishLoading()
+            return
+        }
+        // 一段拉完但 AVPlayer 还要更多（或中途断了）：续拉剩余部分。
+        // 只要这一段有进展就不计失败次数，大文件也能一段段拉完。
+        if context.received > context.receivedAtTaskStart {
+            context.attempts = 0
+            startTask(context)
+            return
+        }
+        context.attempts += 1
+        if context.attempts <= 3 {
+            startTask(context)
+            return
+        }
+        if let error {
+            notifyError(error.localizedDescription)
+            context.request.finishLoading(with: error)
+        } else {
+            notifyError("网盘直链提前结束，只收到 \(context.received / 1024) KB")
+            context.request.finishLoading(with: URLError(.badServerResponse))
         }
     }
 }
@@ -1058,7 +1320,7 @@ struct CloudDriveView: View {
                 if !store.playingName.isEmpty {
                     HStack {
                         Image(systemName: "music.note")
-                        Text("正在播放：\(store.playingName)").lineLimit(1)
+                        Text(store.status.isEmpty ? "正在播放：\(store.playingName)" : store.status).lineLimit(1)
                         Spacer()
                         Button("停止") { store.stop() }
                     }
