@@ -1268,7 +1268,7 @@ final class PlayerManager: NSObject, ObservableObject {
         guard playMode != .repeatOne else { return }
         let upcoming = Array(upcomingQueue.prefix(2).map(\.song))
         guard !upcoming.isEmpty else { return }
-        CoverImagePrefetcher.shared.prefetch(songs: upcoming)
+        Task { @MainActor in CoverImagePrefetcher.shared.prefetch(songs: upcoming) }
         guard externalSourcesEnabled else { return }
 
         thirdPartyPrefetchTask?.cancel()
