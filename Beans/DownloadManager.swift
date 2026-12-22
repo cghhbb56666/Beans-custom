@@ -73,10 +73,16 @@ struct SongDownloadProgress: Equatable {
 
 // MARK: - 歌曲下载
 
-/// 下载歌曲到临时目录（不自动保存到本地）：下载完成后交给播放页弹原生分享，由用户自行选择保存或转发
+/// 下载歌曲统一保存到 Documents/BeansDownloads，「音乐库 → 已下载音乐」里能找到、能播放。
+/// （以前单曲下载进临时目录、分享面板关掉就删，用户反馈下载的音乐找不到。）
 @MainActor
 final class DownloadManager: ObservableObject {
     static let shared = DownloadManager()
+
+    static var downloadsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("BeansDownloads", isDirectory: true)
+    }
 
     @Published private(set) var songProgress: [String: SongDownloadProgress] = [:]
     private var progressOrder: [String] = []
@@ -171,9 +177,8 @@ final class DownloadManager: ObservableObject {
                 continue
             }
 
-            // 3) 保存到临时目录（不占用户存储；分享面板自带「存储到文件 / 转发」选项）
-            let dir = destinationDirectory ?? FileManager.default.temporaryDirectory
-                .appendingPathComponent("BeansShare", isDirectory: true)
+            // 3) 保存到已下载目录，音乐库里随时能找到
+            let dir = destinationDirectory ?? Self.downloadsDirectory
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let safeName = "\(song.name) - \(song.artists)"
                 .replacingOccurrences(of: "/", with: "-")
@@ -567,8 +572,7 @@ final class BatchDownloadManager: ObservableObject {
         wasCancelled = false
         isDownloading = true
 
-        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("BeansDownloads", isDirectory: true)
+        let directory = DownloadManager.downloadsDirectory
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
@@ -610,7 +614,7 @@ final class BatchDownloadManager: ObservableObject {
             if self.wasCancelled {
                 ToastCenter.shared.show("批量下载已取消", duration: 2)
             } else {
-                ToastCenter.shared.show("批量下载完成：成功 \(self.succeededCount) 首", duration: 3)
+                ToastCenter.shared.show("批量下载完成：成功 \(self.succeededCount) 首，在音乐库「已下载音乐」里", duration: 3)
             }
         }
     }

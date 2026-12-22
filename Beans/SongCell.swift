@@ -171,7 +171,9 @@ struct SongCell: View {
         switch result {
         case .success(let downloaded):
             if downloaded.downgraded {
-                ToastCenter.shared.show("目标音质不可用，已降级为 \(downloaded.actualQuality.displayName)", duration: 3)
+                ToastCenter.shared.show("目标音质不可用，已降级为 \(downloaded.actualQuality.displayName)，已保存到音乐库「已下载音乐」", duration: 3)
+            } else {
+                ToastCenter.shared.show("下载完成，已保存到音乐库「已下载音乐」", duration: 3)
             }
             shareFile = ShareFileItem(url: downloaded.url)
         case .failure(let error):

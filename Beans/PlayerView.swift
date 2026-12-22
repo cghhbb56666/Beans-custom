@@ -5136,7 +5136,7 @@ struct PlayerView: View {
             if downloadResult.downgraded {
                 ToastCenter.shared.show("目标音质不可用，已降级为 \(downloadResult.actualQuality.displayName)", duration: 3)
             } else {
-                ToastCenter.shared.show("下载完成：\(downloadResult.actualQuality.displayName)", duration: 2)
+                ToastCenter.shared.show("下载完成，已保存到音乐库「已下载音乐」", duration: 3)
             }
             BeansLogger.shared.log(
                 "下载完成，弹出分享：\(song.name)（请求=\(downloadResult.requestedQuality.rawValue) 实际=\(downloadResult.actualQuality.rawValue)\(downloadResult.downgraded ? "，已自动降级" : "")）",
@@ -5150,11 +5150,8 @@ struct PlayerView: View {
         }
     }
 
-    /// 分享面板关闭后清理临时下载文件（不占用户存储）
+    /// 分享面板关闭后不删文件：下载的歌保存在音乐库「已下载音乐」里
     private func cleanupSharedFile() {
-        if let url = sharedFileURL {
-            try? FileManager.default.removeItem(at: url)
-        }
         sharedFileURL = nil
         shareFile = nil
     }

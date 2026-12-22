@@ -75,6 +75,7 @@ struct LibraryView: View {
     @State private var showHistory = false
     @State private var showWebDAV = false
     @State private var showCloudDrive = false
+    @State private var showDownloads = false
     @State private var selectedBilibiliVideo: Song?
     @State private var showLibraryPlatformMenu = false
     @State private var showProfile = false
@@ -218,14 +219,15 @@ struct LibraryView: View {
                                     .font(BeansFont.appFont(15, .semibold))
                                     .foregroundStyle(Color.beansLabel)
                             }
-                        case "我的歌单":
-                            switch source {
-                            case .netease: playlistsSection
-                            case .qq: qqSection
-                            case .kugou: kugouSection
-                            case .qishui: EmptyView()
-                            case .bilibili: bilibiliSection
+                            Button {
+                                showDownloads = true
+                            } label: {
+                                Label("已下载音乐", systemImage: "arrow.down.circle.fill")
+                                    .font(BeansFont.appFont(15, .semibold))
+                                    .foregroundStyle(Color.beansLabel)
                             }
+                        case "我的歌单":
+                            mergedPlaylistsSection
                         case "最近播放":
                             historySection
                         default:
@@ -245,6 +247,9 @@ struct LibraryView: View {
         }
         .task(id: source) {
             await refreshCurrentSource(force: false)
+        }
+        .task {
+            await loadAllPlaylists()
         }
         .onAppear {
             source = platformPrefs.ensureVisible(source)
@@ -279,6 +284,9 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $showCloudDrive) {
             CloudDriveView()
+        }
+        .sheet(isPresented: $showDownloads) {
+            DownloadsView()
         }
         .fullScreenCover(item: $selectedBilibiliVideo) { song in
             BilibiliNativeStandaloneStack(initialRoute: .video(song))
@@ -491,6 +499,108 @@ struct LibraryView: View {
         .buttonStyle(GlassPressButtonStyle(scale: 0.94))
     }
 
+
+    // MARK: - 我的歌单（仿 Coda：各平台合并成一个纵向网格，不再按平台切换）
+
+    private struct MergedPlaylist: Identifiable {
+        let provider: LibraryProvider
+        let playlist: Playlist
+        var id: String { "\(provider.rawValue)-\(playlist.id)-\(playlist.bilibiliID ?? "")" }
+    }
+
+    private var mergedPlaylists: [MergedPlaylist] {
+        var result: [MergedPlaylist] = []
+        for provider in libraryProviders {
+            switch provider {
+            case .netease:
+                result += orderedNeteasePlaylists.map { MergedPlaylist(provider: provider, playlist: $0) }
+            case .qq:
+                result += orderedQQPlaylists.map { MergedPlaylist(provider: provider, playlist: $0) }
+            case .kugou:
+                result += orderedKugouPlaylists.map { MergedPlaylist(provider: provider, playlist: $0) }
+            case .qishui:
+                break
+            case .bilibili:
+                result += orderedBilibiliPlaylists.map { MergedPlaylist(provider: provider, playlist: $0) }
+            }
+        }
+        return result
+    }
+
+    private var mergedPlaylistsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: "我的歌单", trailing: "新建") {
+                BeansHaptics.tap()
+                newPlaylistName = ""
+                showCreatePlaylist = true
+            }
+            if mergedPlaylists.isEmpty {
+                if qqLoading || kugouLoading || bilibiliLoading {
+                    LoadingStateView()
+                } else {
+                    EmptyStateView(icon: "music.note.list", text: "登录网易云 / QQ / 酷狗后，各平台歌单会合并显示在这里")
+                }
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 16) {
+                    ForEach(mergedPlaylists) { item in
+                        Button {
+                            openRoute(LibraryRoute.playlist(item.playlist))
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .bottomLeading) {
+                                    CoverImage(url: item.playlist.coverURL, size: 108, cornerRadius: 14)
+                                    Text(item.provider.rawValue.replacingOccurrences(of: "音乐", with: ""))
+                                        .font(BeansFont.appFont(10, .semibold))
+                                        .foregroundStyle(Color.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.black.opacity(0.55)))
+                                        .padding(6)
+                                }
+                                Text(item.playlist.name)
+                                    .font(BeansFont.appFont(13, .medium))
+                                    .foregroundStyle(Color.beansLabel)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Text(beansSongCountText(item.playlist.trackCount))
+                                    .font(BeansFont.appFont(11))
+                                    .foregroundStyle(Color.beansComment)
+                            }
+                            .frame(width: 108, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            if item.provider == .netease || item.provider == .qq {
+                                Button(role: .destructive) {
+                                    BeansHaptics.tap()
+                                    source = item.provider
+                                    requestDelete(item.playlist)
+                                } label: {
+                                    Label("删除歌单", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadAllPlaylists() async {
+        if libraryProviders.contains(.netease) {
+            await auth.loadLibrary(force: false)
+        }
+        if libraryProviders.contains(.qq) {
+            await loadQQPlaylists(force: false)
+        }
+        if libraryProviders.contains(.kugou) {
+            await loadKugouPlaylists(force: false)
+        }
+        if libraryProviders.contains(.bilibili) {
+            await loadBilibiliPlaylists(force: false)
+        }
+    }
 
     private var playlistsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
