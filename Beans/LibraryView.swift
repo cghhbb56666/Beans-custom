@@ -214,7 +214,7 @@ struct LibraryView: View {
                             Button {
                                 showCloudDrive = true
                             } label: {
-                                Label("网盘音乐（阿里/百度/光鸭）", systemImage: "cloud.fill")
+                                Label("网盘音乐", systemImage: "cloud.fill")
                                     .font(BeansFont.appFont(15, .semibold))
                                     .foregroundStyle(Color.beansLabel)
                             }

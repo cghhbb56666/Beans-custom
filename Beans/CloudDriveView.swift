@@ -3,6 +3,7 @@ import AVFoundation
 import WebKit
 import UIKit
 import CoreImage
+import UniformTypeIdentifiers
 
 // MARK: - 网盘音乐（参考 Aloha：阿里云盘 / 百度网盘 / 光鸭云盘 / 115 / 123）
 // 登录方式（官方只给光鸭留了第三方短信验证码接口，其余用最省事的官方方式，
@@ -29,6 +30,24 @@ enum CloudProvider: String, CaseIterable, Identifiable {
     case pan115 = "115网盘"
     case pan123 = "123云盘"
     var id: String { rawValue }
+    var iconName: String {
+        switch self {
+        case .aliyun: return "cloud.fill"
+        case .baidu: return "cloud.fill"
+        case .guangya: return "sun.max.fill"
+        case .pan115: return "externaldrive.fill"
+        case .pan123: return "cylinder.fill"
+        }
+    }
+    var iconColor: Color {
+        switch self {
+        case .aliyun: return .orange
+        case .baidu: return .indigo
+        case .guangya: return .yellow
+        case .pan115: return .teal
+        case .pan123: return .green
+        }
+    }
     var shortName: String {
         switch self {
         case .aliyun: return "阿里"
@@ -50,6 +69,8 @@ final class CloudDriveStore: ObservableObject {
     @Published var qrHint = ""
 
     private var player: AVPlayer?
+    private var streamLoader: CloudStreamLoader?
+    private var itemObserver: NSKeyValueObservation?
     private var aliyunAccessToken = ""
     private var aliyunDriveID = ""
     private var currentPath = "/"
@@ -238,7 +259,13 @@ final class CloudDriveStore: ObservableObject {
                 status = "百度取不到直链（常见限制），这个文件暂时播不了"
                 return
             }
-            play(url: url, name: file.name, cookie: cookie)
+            // 百度直链要带 Cookie + netdisk UA 才能下，AVPlayer 直连会静默失败，
+            // 走流式代理转发 Range 请求边下边播。
+            play(url: url, name: file.name, headers: [
+                "Cookie": cookie,
+                "User-Agent": "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;",
+                "Referer": "https://pan.baidu.com/disk/home"
+            ], size: file.size)
         } catch {
             status = "播放失败：\(error.localizedDescription)"
         }
@@ -499,28 +526,37 @@ final class CloudDriveStore: ObservableObject {
     func playGuangya(_ file: CloudFile, access: String) async {
         status = "正在取播放地址：\(file.name)"
         let token = guangyaAccessToken.isEmpty ? access : guangyaAccessToken
-        do {
-            let result = try await postJSON(
-                "https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url",
-                body: ["fileId": file.id],
-                headers: [
-                    "Authorization": "Bearer \(token)",
-                    "Did": guangyaDeviceID(),
-                    "Dt": "4"
-                ]
-            )
-            let data = (result["data"] as? [String: Any]) ?? [:]
-            let urlString = (data["signedURL"] as? String) ?? (data["downloadUrl"] as? String) ?? ""
-            guard let url = URL(string: urlString), !urlString.isEmpty else {
-                status = "光鸭取不到播放地址：\(guangyaError(result) ?? "返回为空")"
-                return
+        // Dt=4 是网页端，非会员大文件会被限（"网页端非会员下载文件大小超过限制"）。
+        // 依次试客户端式接口和不同设备标识，哪个先给出直链用哪个。
+        let attempts: [(String, [String: String])] = [
+            ("https://api.guangyapan.com/userres/v1/get_res_download_url",
+             ["Authorization": "Bearer \(token)", "Did": guangyaDeviceID()]),
+            ("https://api.guangyapan.com/userres/v1/get_res_download_url",
+             ["Authorization": "Bearer \(token)", "Did": guangyaDeviceID(), "Dt": "1"]),
+            ("https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url",
+             ["Authorization": "Bearer \(token)", "Did": guangyaDeviceID(), "Dt": "1"]),
+            ("https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url",
+             ["Authorization": "Bearer \(token)", "Did": guangyaDeviceID(), "Dt": "2"]),
+            ("https://api.guangyapan.com/nd.bizuserres.s/v1/get_res_download_url",
+             ["Authorization": "Bearer \(token)", "Did": guangyaDeviceID(), "Dt": "4"])
+        ]
+        var lastError = "返回为空"
+        for (endpoint, headers) in attempts {
+            do {
+                let result = try await postJSON(endpoint, body: ["fileId": file.id], headers: headers)
+                let data = (result["data"] as? [String: Any]) ?? [:]
+                let urlString = (data["signedURL"] as? String) ?? (data["downloadUrl"] as? String) ?? ""
+                if let url = URL(string: urlString), !urlString.isEmpty {
+                    play(url: url, name: file.name)
+                    return
+                }
+                if let error = guangyaError(result) { lastError = error }
+            } catch {
+                lastError = error.localizedDescription
             }
-            play(url: url, name: file.name)
-        } catch {
-            status = "播放失败：\(error.localizedDescription)"
         }
+        status = "光鸭取不到播放地址：\(lastError)"
     }
-
 
     // MARK: 阿里云盘扫码登录
     /// 生成二维码并轮询，成功返回 refresh_token。用户可用阿里云盘 App 扫，
@@ -685,7 +721,7 @@ final class CloudDriveStore: ObservableObject {
                 status = "115 取不到播放地址，可能需要会员或文件受限"
                 return
             }
-            play(url: url, name: file.name, cookie: cookie)
+            play(url: url, name: file.name, headers: ["Cookie": cookie, "User-Agent": "Mozilla/5.0"], size: file.size)
         } catch {
             status = "播放失败：\(error.localizedDescription)"
         }
@@ -825,14 +861,31 @@ final class CloudDriveStore: ObservableObject {
         }
     }
 
-    private func play(url: URL, name: String, cookie: String? = nil) {
+    private func play(url: URL, name: String, headers: [String: String]? = nil, size: Int64 = 0) {
         let asset: AVURLAsset
-        if let cookie {
-            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Cookie": cookie, "User-Agent": "netdisk"]])
+        if let headers, !headers.isEmpty {
+            let loader = CloudStreamLoader(remoteURL: url, headers: headers, fileSize: size, fileName: name)
+            streamLoader = loader
+            var comps = URLComponents()
+            comps.scheme = "cloudstream"
+            comps.host = "file"
+            comps.percentEncodedPath = "/" + (name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "audio.flac")
+            asset = AVURLAsset(url: comps.url ?? url)
+            asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "beans.cloud.stream"))
         } else {
+            streamLoader = nil
             asset = AVURLAsset(url: url)
         }
-        player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        let item = AVPlayerItem(asset: asset)
+        itemObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            let message = item.error?.localizedDescription ?? "未知错误"
+            Task { @MainActor [weak self] in
+                self?.playingName = ""
+                self?.status = "播放失败：\(message)"
+            }
+        }
+        player = AVPlayer(playerItem: item)
         player?.play()
         playingName = name
         status = "正在播放：\(name)"
@@ -841,6 +894,65 @@ final class CloudDriveStore: ObservableObject {
     func stop() {
         player?.pause()
         playingName = ""
+    }
+}
+
+
+// MARK: - 流式代理（百度等要带 Cookie/UA 的直链，AVPlayer 直连播不了）
+// 自定义 scheme 拦截 AVPlayer 的 Range 请求，带上请求头转发给网盘直链，边下边播。
+final class CloudStreamLoader: NSObject, AVAssetResourceLoaderDelegate {
+    private let remoteURL: URL
+    private let headers: [String: String]
+    private let fileSize: Int64
+    private let fileName: String
+
+    init(remoteURL: URL, headers: [String: String], fileSize: Int64, fileName: String) {
+        self.remoteURL = remoteURL
+        self.headers = headers
+        self.fileSize = fileSize
+        self.fileName = fileName
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
+        Task { await self.handle(loadingRequest) }
+        return true
+    }
+
+    private func handle(_ loadingRequest: AVAssetResourceLoadingRequest) async {
+        let dataRequest = loadingRequest.dataRequest
+        let offset = max(dataRequest?.currentOffset ?? 0, dataRequest?.requestedOffset ?? 0)
+        // 单次最多拉 4MB，AVPlayer 会自己续请求下一段
+        let wanted = dataRequest?.requestedLength ?? 0
+        let length = min(max(wanted, 1), 4 * 1024 * 1024)
+        var req = URLRequest(url: remoteURL)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.setValue("bytes=\(offset)-\(offset + Int64(length) - 1)", forHTTPHeaderField: "Range")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let http = response as? HTTPURLResponse
+            let code = http?.statusCode ?? 0
+            guard code == 200 || code == 206, !data.isEmpty else {
+                loadingRequest.finishLoading(with: URLError(.badServerResponse))
+                return
+            }
+            if let info = loadingRequest.contentInformationRequest {
+                let ext = (fileName as NSString).pathExtension.lowercased()
+                info.contentType = UTType(filenameExtension: ext)?.identifier
+                    ?? (ext == "flac" ? "org.xiph.flac" : "public.audio")
+                var total = fileSize
+                if total <= 0, let range = http?.value(forHTTPHeaderField: "Content-Range"),
+                   let slash = range.lastIndex(of: "/"), let parsed = Int64(range[range.index(after: slash)...]) {
+                    total = parsed
+                }
+                if total > 0 { info.contentLength = total }
+                info.isByteRangeAccessSupported = true
+            }
+            dataRequest?.respond(with: data)
+            loadingRequest.finishLoading()
+        } catch {
+            loadingRequest.finishLoading(with: error)
+        }
     }
 }
 
@@ -860,22 +972,139 @@ struct CloudDriveView: View {
     @State private var pan123Password = ""
     @State private var showBaiduLogin = false
     @State private var folderStack: [CloudFile] = []
+    @State private var showDetail = false
+    @AppStorage("beans.cloud.hideUnconnected") private var hideUnconnected = false
+
+    private func isConnected(_ p: CloudProvider) -> Bool {
+        switch p {
+        case .aliyun: return !aliyunRefresh.isEmpty
+        case .baidu: return !baiduCookie.isEmpty
+        case .guangya: return !guangyaAccess.isEmpty || !guangyaRefresh.isEmpty
+        case .pan115: return !pan115Cookie.isEmpty
+        case .pan123: return !pan123Token.isEmpty
+        }
+    }
+
+    private func connect(_ p: CloudProvider) {
+        folderStack = []
+        Task {
+            switch p {
+            case .aliyun:
+                await store.loadAliyun(refreshToken: aliyunRefresh.trimmingCharacters(in: .whitespacesAndNewlines))
+            case .baidu:
+                await store.loadBaidu(cookie: baiduCookie.trimmingCharacters(in: .whitespacesAndNewlines))
+            case .guangya:
+                if let updated = await store.loadGuangya(access: guangyaAccess, refresh: guangyaRefresh) {
+                    guangyaAccess = updated.0
+                    guangyaRefresh = updated.1
+                }
+            case .pan115:
+                await store.load115(cookie: pan115Cookie)
+            case .pan123:
+                await store.load123(token: pan123Token)
+            }
+        }
+    }
+
+    private var providerGrid: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("网盘").font(.title2.bold())
+                    Text("\(CloudProvider.allCases.filter { isConnected($0) }.count) 个已连接")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    ForEach(CloudProvider.allCases.filter { !hideUnconnected || isConnected($0) }) { p in
+                        Button {
+                            provider = p
+                            store.files = []
+                            folderStack = []
+                            store.status = ""
+                            store.qrImage = nil
+                            showDetail = true
+                            if isConnected(p) { connect(p) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: p.iconName)
+                                    .font(.title3)
+                                    .foregroundStyle(p.iconColor)
+                                    .frame(width: 36, height: 36)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(p.rawValue)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    if isConnected(p) {
+                                        Label("已连接", systemImage: "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    } else {
+                                        Text("登录")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            .padding(14)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Toggle("隐藏未登录的网盘", isOn: $hideUnconnected)
+                    .padding(.top, 4)
+                if !store.playingName.isEmpty {
+                    HStack {
+                        Image(systemName: "music.note")
+                        Text("正在播放：\(store.playingName)").lineLimit(1)
+                        Spacer()
+                        Button("停止") { store.stop() }
+                    }
+                    .font(.footnote)
+                }
+            }
+            .padding()
+        }
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    Picker("网盘", selection: $provider) {
-                        ForEach(CloudProvider.allCases) { Text($0.shortName).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: provider) { _, _ in
-                        store.files = []
-                        folderStack = []
-                        store.status = ""
-                        store.qrImage = nil
+            Group {
+                if showDetail {
+                    detailList
+                } else {
+                    providerGrid
+                }
+            }
+            .sheet(isPresented: $showBaiduLogin) {
+                BaiduLoginSheet { cookie in
+                    baiduCookie = cookie
+                    folderStack = []
+                    Task { await store.loadBaidu(cookie: cookie) }
+                }
+            }
+            .navigationTitle(showDetail ? provider.rawValue : "网盘音乐")
+            .toolbar {
+                if showDetail {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            showDetail = false
+                        } label: {
+                            Label("网盘", systemImage: "chevron.left")
+                        }
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var detailList: some View {
+            List {
                 Section("登录") {
                     switch provider {
                     case .aliyun:
@@ -1090,20 +1319,6 @@ struct CloudDriveView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showBaiduLogin) {
-                BaiduLoginSheet { cookie in
-                    baiduCookie = cookie
-                    folderStack = []
-                    Task { await store.loadBaidu(cookie: cookie) }
-                }
-            }
-            .navigationTitle("网盘音乐")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
     }
 }
 
