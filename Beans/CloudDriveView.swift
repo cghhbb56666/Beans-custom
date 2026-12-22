@@ -21,6 +21,7 @@ struct CloudFile: Identifiable {
     var etag: String = ""
     var s3keyFlag: String = ""
     var pickCode: String = ""
+    var fsId: Int64 = 0
 }
 
 enum CloudProvider: String, CaseIterable, Identifiable {
@@ -74,6 +75,7 @@ final class CloudDriveStore: ObservableObject {
     private var timeControlObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var cloudActuallyPlaying = false
+    private var cloudFailed = false
     private var aliyunAccessToken = ""
     private var aliyunDriveID = ""
     private var currentPath = "/"
@@ -235,7 +237,8 @@ final class CloudDriveStore: ObservableObject {
                     id: (item["path"] as? String) ?? UUID().uuidString,
                     name: (item["server_filename"] as? String) ?? "未知",
                     isFolder: ((item["isdir"] as? NSNumber)?.intValue ?? 0) == 1,
-                    size: (item["size"] as? NSNumber)?.int64Value ?? 0
+                    size: (item["size"] as? NSNumber)?.int64Value ?? 0,
+                    fsId: (item["fs_id"] as? NSNumber)?.int64Value ?? 0
                 )
             }
             status = files.isEmpty ? "这个文件夹是空的" : "共 \(files.count) 个文件，点歌曲播放（百度直链受限时可能播不了）"
@@ -246,32 +249,57 @@ final class CloudDriveStore: ObservableObject {
 
     func playBaidu(_ file: CloudFile, cookie: String) async {
         status = "正在取播放地址：\(file.name)"
-        var comps = URLComponents(string: "https://pan.baidu.com/api/filemetas")!
-        comps.queryItems = [
-            URLQueryItem(name: "dlink", value: "1"),
-            URLQueryItem(name: "target", value: "[\"\(file.id)\"]")
-        ]
-        var req = URLRequest(url: comps.url!)
-        req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        req.setValue("https://pan.baidu.com/disk/home", forHTTPHeaderField: "Referer")
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            let info = ((json["info"] as? [[String: Any]]) ?? []).first
-            guard let dlink = info?["dlink"] as? String, let url = URL(string: dlink) else {
-                status = "百度取不到直链（常见限制），这个文件暂时播不了"
+        // 先走新版 xpan 接口（按 fs_id 取直链），取不到再退回旧的 filemetas。
+        var dlink: String?
+        if file.fsId > 0 {
+            var comps = URLComponents(string: "https://pan.baidu.com/rest/2.0/xpan/multimedia")!
+            comps.queryItems = [
+                URLQueryItem(name: "method", value: "filemetas"),
+                URLQueryItem(name: "dlink", value: "1"),
+                URLQueryItem(name: "fsids", value: "[\(file.fsId)]")
+            ]
+            var req = URLRequest(url: comps.url!)
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+            req.setValue("https://pan.baidu.com/disk/home", forHTTPHeaderField: "Referer")
+            if let (data, _) = try? await URLSession.shared.data(for: req),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let info = ((json["list"] as? [[String: Any]]) ?? []).first {
+                dlink = info["dlink"] as? String
+            }
+        }
+        if dlink == nil {
+            var comps = URLComponents(string: "https://pan.baidu.com/api/filemetas")!
+            comps.queryItems = [
+                URLQueryItem(name: "dlink", value: "1"),
+                URLQueryItem(name: "target", value: "[\"\(file.id)\"]")
+            ]
+            var req = URLRequest(url: comps.url!)
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+            req.setValue("https://pan.baidu.com/disk/home", forHTTPHeaderField: "Referer")
+            do {
+                let (data, _) = try await URLSession.shared.data(for: req)
+                let json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                let info = ((json["info"] as? [[String: Any]]) ?? []).first
+                dlink = info?["dlink"] as? String
+            } catch {
+                status = "播放失败：\(error.localizedDescription)"
                 return
             }
-            // 百度直链要带 Cookie + netdisk UA 才能下，AVPlayer 直连会静默失败，
-            // 走流式代理转发 Range 请求边下边播。
-            play(url: url, name: file.name, headers: [
-                "Cookie": cookie,
-                "User-Agent": "pan.baidu.com",
-                "Referer": "https://pan.baidu.com/disk/home"
-            ], size: file.size)
-        } catch {
-            status = "播放失败：\(error.localizedDescription)"
         }
+        guard let dlink, let url = URL(string: dlink) else {
+            status = "百度取不到直链（常见限制），这个文件暂时播不了"
+            return
+        }
+        // 百度直链超过 50MB 时只认 UA=pan.baidu.com；下载器都是只带 UA 不带
+        // Cookie。先只带 UA 拉，万一返回 403，流式代理会自动换成带
+        // Cookie+Referer 再试一次。AVPlayer 直连会静默失败，走流式代理。
+        play(url: url, name: file.name, headers: [
+            "User-Agent": "pan.baidu.com"
+        ], alternateHeaders: [
+            "Cookie": cookie,
+            "User-Agent": "pan.baidu.com",
+            "Referer": "https://pan.baidu.com/disk/home"
+        ], size: file.size)
     }
 
     func goUpBaidu(cookie: String) async {
@@ -864,24 +892,31 @@ final class CloudDriveStore: ObservableObject {
         }
     }
 
-    private func play(url: URL, name: String, headers: [String: String]? = nil, size: Int64 = 0) {
+    private func play(url: URL, name: String, headers: [String: String]? = nil, alternateHeaders: [String: String]? = nil, size: Int64 = 0) {
         // 先停掉上一首网盘播放，避免旧的流式请求继续占带宽
         streamLoader?.cancelAll()
         player?.pause()
         cloudActuallyPlaying = false
+        cloudFailed = false
         let asset: AVURLAsset
         if let headers, !headers.isEmpty {
-            let loader = CloudStreamLoader(remoteURL: url, headers: headers, fileSize: size, fileName: name)
+            let loader = CloudStreamLoader(remoteURL: url, headers: headers, alternateHeaders: alternateHeaders, fileSize: size, fileName: name)
             loader.onProgress = { [weak self] received in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.cloudActuallyPlaying, self.playingName == name else { return }
-                    let kb = max(1, received / 1024)
-                    self.status = "缓冲中：\(name)（已收到 \(kb) KB，百度限速时要等几秒）"
+                    guard let self, !self.cloudActuallyPlaying, !self.cloudFailed, self.playingName == name else { return }
+                    let gotMB = Double(received) / 1_048_576
+                    if size > 0 {
+                        let totalMB = Double(size) / 1_048_576
+                        self.status = String(format: "缓冲中：%@（已收到 %.1f / %.1f MB）", name, gotMB, totalMB)
+                    } else {
+                        self.status = String(format: "缓冲中：%@（已收到 %.1f MB）", name, gotMB)
+                    }
                 }
             }
             loader.onError = { [weak self] message in
                 Task { @MainActor [weak self] in
                     guard let self, self.playingName == name else { return }
+                    self.cloudFailed = true
                     self.status = "播放失败：\(message)"
                 }
             }
@@ -891,7 +926,7 @@ final class CloudDriveStore: ObservableObject {
             comps.host = "file"
             comps.percentEncodedPath = "/" + (name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "audio.flac")
             asset = AVURLAsset(url: comps.url ?? url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-            asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "beans.cloud.stream"))
+            asset.resourceLoader.setDelegate(loader, queue: loader.queue)
         } else {
             streamLoader = nil
             asset = AVURLAsset(url: url)
@@ -900,14 +935,14 @@ final class CloudDriveStore: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         try? AVAudioSession.sharedInstance().setActive(true)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 8
+        item.preferredForwardBufferDuration = 4
         itemObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             if item.status == .failed {
                 let message = item.error?.localizedDescription ?? "未知错误"
                 Task { @MainActor [weak self] in
                     guard let self, self.playingName == name else { return }
-                    self.playingName = ""
                     self.cloudActuallyPlaying = false
+                    self.cloudFailed = true
                     if !self.status.hasPrefix("播放失败") {
                         self.status = "播放失败：\(message)"
                     }
@@ -932,11 +967,16 @@ final class CloudDriveStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.playingName == name else { return }
                 self.cloudActuallyPlaying = playing
-                self.status = playing ? "正在播放：\(name)" : "缓冲中：\(name)（百度限速时要等几秒）"
+                if playing {
+                    self.status = "正在播放：\(name)"
+                } else if !self.cloudFailed, !self.status.contains("已收到") {
+                    self.status = "缓冲中：\(name)（多连接拉取中）"
+                }
             }
         }
         playingName = name
-        status = "缓冲中：\(name)（百度限速时要等几秒）"
+        status = "缓冲中：\(name)（多连接拉取中）"
+        newPlayer.automaticallyWaitsToMinimizeStalling = false
         newPlayer.play()
     }
 
@@ -945,6 +985,7 @@ final class CloudDriveStore: ObservableObject {
         streamLoader?.cancelAll()
         streamLoader = nil
         cloudActuallyPlaying = false
+        cloudFailed = false
         playingName = ""
         status = "已停止播放"
     }
@@ -953,27 +994,37 @@ final class CloudDriveStore: ObservableObject {
 
 // MARK: - 流式代理（百度等要带 Cookie/UA 的直链，AVPlayer 直连播不了）
 // 自定义 scheme 拦截 AVPlayer 的 Range 请求，带上请求头转发给网盘直链。
-// 关键：数据一到就喂给 AVPlayer（边下边播），不能等整段下载完再 respond——
-// 百度限速时等 4MB/整首下完会长时间显示播放却没声音。
+// 百度限速是按连接算的：单条连接拉 52MB 的 FLAC 根本喂不饱播放器，
+// 会一直缓冲没声音。所以每个请求拆成 1MB 分片、6 条连接并行拉，
+// 分片按顺序拼好立刻喂给 AVPlayer（边下边播）。
+// 首选请求头被拒（401/403）时，自动换备用请求头整批重试一次。
 final class CloudStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate {
     private let remoteURL: URL
-    private let headers: [String: String]
+    private var headers: [String: String]
+    private let alternateHeaders: [String: String]?
+    private var triedAlternate = false
     private let fileSize: Int64
     private let fileName: String
     var onProgress: ((Int64) -> Void)?
     var onError: ((String) -> Void)?
 
+    /// 资源加载回调和网络回调共用同一条串行队列，避免状态竞态。
+    let queue = DispatchQueue(label: "beans.cloud.stream")
+
+    private let pieceSize: Int64 = 1024 * 1024
+    private let maxParallel = 6
+
     private final class Context {
         let request: AVAssetResourceLoadingRequest
         let offset: Int64
-        let wanted: Int64
-        var received: Int64 = 0
-        var skip: Int64 = 0
-        var task: URLSessionDataTask?
-        var attempts = 0
-        var receivedAtTaskStart: Int64 = 0
+        var wanted: Int64
+        var delivered: Int64 = 0
+        var nextFetchPiece = 0
+        var deliverPiece = 0
+        var buffered: [Int: Data] = [:]
+        var attempts: [Int: Int] = [:]
+        var finished = false
         var cancelled = false
-        var httpCode = 0
         init(request: AVAssetResourceLoadingRequest, offset: Int64, wanted: Int64) {
             self.request = request
             self.offset = offset
@@ -981,41 +1032,59 @@ final class CloudStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         }
     }
 
-    private let lock = NSLock()
-    private var contexts: [Int: Context] = [:]
+    private final class PieceState {
+        let context: Context
+        let piece: Int
+        let expected: Int64
+        var buffer = Data()
+        var skip: Int64 = 0
+        var httpCode = 0
+        init(context: Context, piece: Int, expected: Int64) {
+            self.context = context
+            self.piece = piece
+            self.expected = expected
+        }
+    }
+
+    private var contexts: [Context] = []
+    private var pieceStates: [Int: PieceState] = [:]
     private var session: URLSession?
     private var totalResponded: Int64 = 0
     private var lastProgressNotice: Int64 = 0
     private var errorNotified = false
     private var invalidated = false
 
-    init(remoteURL: URL, headers: [String: String], fileSize: Int64, fileName: String) {
+    init(remoteURL: URL, headers: [String: String], alternateHeaders: [String: String]? = nil,
+         fileSize: Int64, fileName: String) {
         self.remoteURL = remoteURL
         self.headers = headers
+        self.alternateHeaders = alternateHeaders
         self.fileSize = fileSize
         self.fileName = fileName
         super.init()
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.httpMaximumConnectionsPerHost = 4
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-        session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 3600
+        config.httpMaximumConnectionsPerHost = 8
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 1
+        opQueue.underlyingQueue = queue
+        session = URLSession(configuration: config, delegate: self, delegateQueue: opQueue)
     }
 
     func cancelAll() {
-        lock.lock()
-        invalidated = true
-        let all = Array(contexts.values)
-        contexts.removeAll()
-        let currentSession = session
-        session = nil
-        lock.unlock()
-        for context in all {
-            context.cancelled = true
-            context.task?.cancel()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.invalidated = true
+            for context in self.contexts { context.cancelled = true }
+            self.contexts.removeAll()
+            // 先摘掉状态再取消任务，取消回调进来时查不到状态会被忽略
+            let states = Array(self.pieceStates.values)
+            self.pieceStates.removeAll()
+            _ = states
+            self.session?.invalidateAndCancel()
+            self.session = nil
         }
-        currentSession?.invalidateAndCancel()
     }
 
     private var contentType: String {
@@ -1045,105 +1114,178 @@ final class CloudStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
         } else {
             wanted = Int64(dataRequest.requestedLength)
         }
-        // 先把类型/总长度告诉 AVPlayer，它才能开始解码判断
         if let info = loadingRequest.contentInformationRequest {
             info.contentType = contentType
             if fileSize > 0 { info.contentLength = fileSize }
             info.isByteRangeAccessSupported = true
         }
         let context = Context(request: loadingRequest, offset: offset, wanted: wanted)
-        startTask(context)
+        contexts.append(context)
+        schedule(context)
         return true
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         didCancel loadingRequest: AVAssetResourceLoadingRequest) {
-        lock.lock()
-        let matched = contexts.values.filter { $0.request === loadingRequest }
-        for context in matched {
+        for context in contexts where context.request === loadingRequest {
             context.cancelled = true
-            context.task?.cancel()
-            if let task = context.task { contexts.removeValue(forKey: task.taskIdentifier) }
+            cancelPieces(of: context)
         }
-        lock.unlock()
+        contexts.removeAll { $0.request === loadingRequest }
     }
 
-    private func startTask(_ context: Context) {
-        lock.lock()
-        if invalidated || context.cancelled {
-            lock.unlock()
-            return
+    // MARK: 分片调度（都在 queue 上跑）
+
+    private func activeCount(of context: Context) -> Int {
+        pieceStates.values.filter { $0.context === context }.count
+    }
+
+    private func schedule(_ context: Context) {
+        guard !invalidated, !context.cancelled, !context.finished else { return }
+        while activeCount(of: context) < maxParallel {
+            while context.buffered[context.nextFetchPiece] != nil {
+                context.nextFetchPiece += 1
+            }
+            let pieceStart = Int64(context.nextFetchPiece) * pieceSize
+            guard pieceStart < context.wanted else { return }
+            let piece = context.nextFetchPiece
+            context.nextFetchPiece += 1
+            startPiece(context, piece: piece)
         }
-        let currentSession = session
-        lock.unlock()
-        guard let currentSession else { return }
-        let taskOffset = context.offset + context.received
-        let remaining = context.wanted - context.received
-        guard remaining > 0 else {
-            context.request.finishLoading()
-            return
-        }
-        // 单个网络请求最多拉 8MB，拉完自动续下一段；数据到达即转发，不等整段
-        let chunk = min(remaining, 8 * 1024 * 1024)
+    }
+
+    private func startPiece(_ context: Context, piece: Int) {
+        guard let session, !invalidated, !context.cancelled, !context.finished else { return }
+        let pieceStart = Int64(piece) * pieceSize
+        let expected = min(pieceSize, context.wanted - pieceStart)
+        guard expected > 0 else { return }
+        let start = context.offset + pieceStart
         var req = URLRequest(url: remoteURL)
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        if chunk >= Int64.max / 8 {
-            req.setValue("bytes=\(taskOffset)-", forHTTPHeaderField: "Range")
+        if expected >= Int64.max / 8 {
+            req.setValue("bytes=\(start)-", forHTTPHeaderField: "Range")
         } else {
-            req.setValue("bytes=\(taskOffset)-\(taskOffset + chunk - 1)", forHTTPHeaderField: "Range")
+            req.setValue("bytes=\(start)-\(start + expected - 1)", forHTTPHeaderField: "Range")
         }
-        context.skip = 0
-        context.httpCode = 0
-        context.receivedAtTaskStart = context.received
-        let task = currentSession.dataTask(with: req)
-        context.task = task
-        lock.lock()
-        contexts[task.taskIdentifier] = context
-        lock.unlock()
+        let task = session.dataTask(with: req)
+        pieceStates[task.taskIdentifier] = PieceState(context: context, piece: piece, expected: expected)
         task.resume()
     }
 
-    private func context(for task: URLSessionTask) -> Context? {
-        lock.lock()
-        defer { lock.unlock() }
-        return contexts[task.taskIdentifier]
+    private func cancelPieces(of context: Context) {
+        let ids = pieceStates.filter { $0.value.context === context }.map { $0.key }
+        for id in ids { pieceStates.removeValue(forKey: id) }
+        session?.getAllTasks { tasks in
+            for task in tasks where ids.contains(task.taskIdentifier) {
+                task.cancel()
+            }
+        }
     }
 
-    private func notifyError(_ message: String) {
-        lock.lock()
-        let shouldNotify = !errorNotified
-        errorNotified = true
-        lock.unlock()
-        if shouldNotify { onError?(message) }
+    private func deliver(_ context: Context) {
+        while let data = context.buffered[context.deliverPiece] {
+            context.buffered.removeValue(forKey: context.deliverPiece)
+            context.deliverPiece += 1
+            context.request.dataRequest?.respond(with: data)
+            context.delivered += Int64(data.count)
+            totalResponded += Int64(data.count)
+            if lastProgressNotice == 0 || totalResponded - lastProgressNotice >= 256 * 1024 {
+                lastProgressNotice = totalResponded
+                onProgress?(totalResponded)
+            }
+            if context.delivered >= context.wanted {
+                context.finished = true
+                context.request.finishLoading()
+                cancelPieces(of: context)
+                contexts.removeAll { $0 === context }
+                return
+            }
+        }
+        schedule(context)
     }
+
+    private func fail(_ context: Context, message: String) {
+        guard !context.finished, !context.cancelled else { return }
+        context.finished = true
+        cancelPieces(of: context)
+        contexts.removeAll { $0 === context }
+        if !errorNotified {
+            errorNotified = true
+            onError?(message)
+        }
+        context.request.finishLoading(with: NSError(
+            domain: "BeansCloud", code: -1,
+            userInfo: [NSLocalizedDescriptionKey: message]))
+    }
+
+    /// 首选请求头被拒：换备用请求头，把没拉完的分片整批重拉。
+    private func switchToAlternateHeaders() {
+        guard let alternateHeaders, !triedAlternate else { return }
+        triedAlternate = true
+        headers = alternateHeaders
+        for context in contexts where !context.finished && !context.cancelled {
+            cancelPieces(of: context)
+            context.attempts.removeAll()
+            context.nextFetchPiece = context.deliverPiece
+            schedule(context)
+        }
+    }
+
+    private func retryOrFail(_ state: PieceState, message: String) {
+        let context = state.context
+        guard !context.finished, !context.cancelled, !invalidated else { return }
+        let attempts = (context.attempts[state.piece] ?? 0) + 1
+        context.attempts[state.piece] = attempts
+        if attempts <= 3 {
+            startPiece(context, piece: state.piece)
+        } else {
+            fail(context, message: message)
+        }
+    }
+
+    // MARK: URLSessionDataDelegate
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let context = context(for: dataTask) else {
+        guard let state = pieceStates[dataTask.taskIdentifier] else {
             completionHandler(.cancel)
             return
         }
         let http = response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
-        context.httpCode = code
-        guard code == 200 || code == 206 else {
+        state.httpCode = code
+        if code == 401 || code == 403, alternateHeaders != nil, !triedAlternate {
+            pieceStates.removeValue(forKey: dataTask.taskIdentifier)
             completionHandler(.cancel)
-            lock.lock()
-            contexts.removeValue(forKey: dataTask.taskIdentifier)
-            lock.unlock()
-            notifyError("网盘直链返回 HTTP \(code)，可能登录失效或直链受限，重新登录百度再试")
-            context.request.finishLoading(with: NSError(
-                domain: "BeansCloud", code: code,
-                userInfo: [NSLocalizedDescriptionKey: "网盘直链返回 HTTP \(code)"]))
+            switchToAlternateHeaders()
             return
         }
-        let taskOffset = context.offset + context.received
-        if code == 200, taskOffset > 0 {
-            // 服务端忽略 Range 返回整文件：跳过前面不需要的字节
-            context.skip = taskOffset
+        guard code == 200 || code == 206 else {
+            pieceStates.removeValue(forKey: dataTask.taskIdentifier)
+            completionHandler(.cancel)
+            if code == 416 {
+                // 请求位置已到文件尾：把 wanted 收缩到已交付处正常结束
+                let context = state.context
+                context.wanted = context.delivered
+                if context.delivered > 0 || context.deliverPiece > 0 {
+                    context.finished = true
+                    context.request.finishLoading()
+                    cancelPieces(of: context)
+                    contexts.removeAll { $0 === context }
+                } else {
+                    fail(context, message: "网盘直链返回 HTTP 416，文件位置不对")
+                }
+            } else {
+                retryOrFail(state, message: "网盘直链返回 HTTP \(code)，可能登录失效或直链受限，重新登录百度再试")
+            }
+            return
         }
-        if let info = context.request.contentInformationRequest {
+        if code == 200 {
+            // 服务端忽略 Range 返回整文件：跳过分片之前的字节
+            state.skip = state.context.offset + Int64(state.piece) * pieceSize
+        }
+        if let info = state.context.request.contentInformationRequest {
             info.contentType = contentType
             var total = fileSize
             if total <= 0, let range = http?.value(forHTTPHeaderField: "Content-Range"),
@@ -1160,61 +1302,52 @@ final class CloudStreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessi
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let context = context(for: dataTask), !context.cancelled else { return }
+        guard let state = pieceStates[dataTask.taskIdentifier],
+              !state.context.cancelled, !state.context.finished else { return }
         var chunk = data
-        if context.skip > 0 {
-            if Int64(chunk.count) <= context.skip {
-                context.skip -= Int64(chunk.count)
+        if state.skip > 0 {
+            if Int64(chunk.count) <= state.skip {
+                state.skip -= Int64(chunk.count)
                 return
             }
-            chunk = chunk.dropFirst(Int(context.skip))
-            context.skip = 0
+            chunk = chunk.dropFirst(Int(state.skip))
+            state.skip = 0
         }
-        let remaining = context.wanted - context.received
-        guard remaining > 0 else { return }
-        if Int64(chunk.count) > remaining {
-            chunk = chunk.prefix(Int(remaining))
+        let room = state.expected - Int64(state.buffer.count)
+        guard room > 0 else { return }
+        if Int64(chunk.count) > room {
+            chunk = chunk.prefix(Int(room))
         }
-        context.request.dataRequest?.respond(with: chunk)
-        context.received += Int64(chunk.count)
-        lock.lock()
-        totalResponded += Int64(chunk.count)
-        let shouldNotify = lastProgressNotice == 0 || totalResponded - lastProgressNotice >= 1024 * 1024
-        if shouldNotify { lastProgressNotice = totalResponded }
-        let total = totalResponded
-        lock.unlock()
-        if shouldNotify { onProgress?(total) }
+        state.buffer.append(chunk)
+        if Int64(state.buffer.count) >= state.expected {
+            pieceStates.removeValue(forKey: dataTask.taskIdentifier)
+            dataTask.cancel()
+            let context = state.context
+            context.buffered[state.piece] = state.buffer
+            deliver(context)
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let context = context(for: task) else { return }
-        lock.lock()
-        contexts.removeValue(forKey: task.taskIdentifier)
-        lock.unlock()
-        if context.cancelled || invalidated { return }
-        if context.received >= context.wanted {
-            context.request.finishLoading()
+        guard let state = pieceStates.removeValue(forKey: task.taskIdentifier) else { return }
+        let context = state.context
+        guard !context.cancelled, !context.finished, !invalidated else { return }
+        if Int64(state.buffer.count) >= state.expected {
+            context.buffered[state.piece] = state.buffer
+            deliver(context)
             return
         }
-        // 一段拉完但 AVPlayer 还要更多（或中途断了）：续拉剩余部分。
-        // 只要这一段有进展就不计失败次数，大文件也能一段段拉完。
-        if context.received > context.receivedAtTaskStart {
-            context.attempts = 0
-            startTask(context)
+        if error == nil, !state.buffer.isEmpty {
+            // 服务端提前结束但给了数据：当作最后一片，交付后正常收尾
+            let pieceEnd = Int64(state.piece) * pieceSize + Int64(state.buffer.count)
+            if pieceEnd < context.wanted { context.wanted = pieceEnd }
+            context.buffered[state.piece] = state.buffer
+            deliver(context)
             return
         }
-        context.attempts += 1
-        if context.attempts <= 3 {
-            startTask(context)
-            return
-        }
-        if let error {
-            notifyError(error.localizedDescription)
-            context.request.finishLoading(with: error)
-        } else {
-            notifyError("网盘直链提前结束，只收到 \(context.received / 1024) KB")
-            context.request.finishLoading(with: URLError(.badServerResponse))
-        }
+        let message = error?.localizedDescription
+            ?? "网盘直链提前结束，只收到 \(state.buffer.count / 1024) KB"
+        retryOrFail(state, message: message)
     }
 }
 
