@@ -246,6 +246,9 @@ final class PlayerManager: NSObject, ObservableObject {
     private var crossPlatformFallbackOriginKey: String?
     private var crossPlatformFallbackTriedSources = Set<String>()
     private var crossPlatformFallbackInFlightSongKey: String?
+    /// build72：一次匹配收集到的剩余候选（按平台优先级排好）。
+    /// 第一个候选播不了直接换下一个，不再整轮重搜各平台。
+    private var crossPlatformFallbackPendingCandidates: [Song] = []
 
     static var storedListeningDuration: TimeInterval {
         max(0, UserDefaults.standard.double(forKey: listeningDurationKey))
@@ -2300,8 +2303,12 @@ final class PlayerManager: NSObject, ObservableObject {
                 "Playback failed: \(playbackFailureMessage(for: failedSong, reason: reason, english: true))"
             )
         }
-        Task { @MainActor in
-            ToastCenter.shared.show(failureMessage, duration: 3)
+        // build72：能自动跳下一首就静默跳，不弹长提示（用户
+        // 明确要求）；只有没法跳（单曲/关了自动跳）才提示。
+        if !(shouldAutoSkip && queue.count > 1) {
+            Task { @MainActor in
+                ToastCenter.shared.show(failureMessage, duration: 3)
+            }
         }
         guard shouldAutoSkip, queue.count > 1 else { return }
         let failedSongKey = failedSong.identityKey
@@ -2332,6 +2339,20 @@ final class PlayerManager: NSObject, ObservableObject {
         guard enabled,
               crossPlatformFallbackInFlightSongKey != song.identityKey else { return false }
 
+        // build72：上一轮匹配已收集好剩余候选，当前候选播不了
+        // 直接换下一个（静默，不弹提示、不整轮重搜）。
+        if !crossPlatformFallbackPendingCandidates.isEmpty,
+           queue.indices.contains(currentIndex) {
+            let replacement = crossPlatformFallbackPendingCandidates.removeFirst()
+            crossPlatformFallbackTriedSources.insert(replacement.source.rawValue)
+            queue[currentIndex] = replacement
+            BeansLogger.shared.log(
+                "跨平台候选切换：\(song.name) -> \(replacement.source.rawValue) \(replacement.name)（剩\(crossPlatformFallbackPendingCandidates.count)个候选）",
+                level: .info)
+            loadCurrent(resumeAt: progress)
+            return true
+        }
+
         if crossPlatformFallbackOriginKey == nil {
             crossPlatformFallbackOriginKey = song.identityKey
             crossPlatformFallbackTriedSources = [song.source.rawValue]
@@ -2357,32 +2378,46 @@ final class PlayerManager: NSObject, ObservableObject {
         // 给 20 秒上限，超时直接跳下一首，不再无限转圈。
         loadStartedAt = Date()
         scheduleResolveWatchdog(generation: generation, songKey: songKey)
-        Task { @MainActor in
-            ToastCenter.shared.show("当前平台无法播放，正在查找其它平台的同一歌曲", duration: 2)
-        }
+        // build72：静默匹配，不弹长提示（用户明确要求无法播放
+        // 不要弹提示）；Apple Music 每首都要走这条路，弹提示
+        // 等于每首都在报错。
+        BeansLogger.shared.log(
+            "跨平台静默匹配：\(song.name) / \(song.artists)｜已试=\(crossPlatformFallbackTriedSources.sorted().joined(separator: ","))",
+            level: .info)
         Task { [weak self] in
             guard let self else { return }
             // build71：只把真正换过去播的平台记为已试。此前匹配前
             // 就把全部平台都标成已试，切到 QQ 再播不了时没有平台
             // 可换、直接判定播放失败（2026-12-25 用户反馈 Apple
             // Music 播放不了，截图正是切 QQ 后卡住）。
-            let found: [(Int, Song)] = await withTaskGroup(of: (Int, Song)?.self) { group in
+            // build72：每平台收最多 3 个候选，按平台优先级+匹配
+            // 分排序成候选队列。只押一个 QQ 候选时它播不了就要
+            // 整轮重搜、逐平台慢慢试，用户看到的就是一直卡住。
+            let found: [(Int, Int, Song)] = await withTaskGroup(
+                of: [(Int, Int, Song)].self
+            ) { group in
                 for (index, source) in sources.enumerated() {
                     group.addTask { [weak self] in
-                        guard let self,
-                              let candidate = await self.matchingSong(song, on: source)
-                        else { return nil }
-                        return (index, candidate)
+                        guard let self else { return [] }
+                        let candidates = await self.matchingSongs(song, on: source)
+                        return candidates.enumerated().map { (index, $0.offset, $0.element) }
                     }
                 }
-                var values: [(Int, Song)] = []
+                var values: [(Int, Int, Song)] = []
                 for await value in group {
-                    if let value { values.append(value) }
+                    values.append(contentsOf: value)
                 }
                 return values
             }
             guard !Task.isCancelled else { return }
-            let replacement = found.min { $0.0 < $1.0 }?.1
+            var ordered = found
+                .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+                .map { $0.2 }
+            // 同一平台同名多版本只留队列前段，总数封顶，避免
+            // 一首歌在候选里试几分钟不跳下一首。
+            ordered = Array(ordered.prefix(8))
+            let replacement = ordered.first
+            let pending = Array(ordered.dropFirst())
 
             await MainActor.run {
                 guard generation == self.loadGeneration,
@@ -2390,12 +2425,26 @@ final class PlayerManager: NSObject, ObservableObject {
                 self.crossPlatformFallbackInFlightSongKey = nil
                 guard let replacement,
                       self.queue.indices.contains(self.currentIndex) else {
-                    self.finishUnrecoverablePlaybackFailure(song: song, reason: reason)
+                    // build72 修无限循环：匹配不到任何候选时此前
+                    // 又调 finish -> 又进跨平台匹配 -> 再搜一轮，
+                    // 永远卡在“正在查找”不跳下一首。现在直接
+                    // 收尾自动跳下一首。
+                    BeansLogger.shared.log(
+                        "跨平台匹配无候选，跳过：\(song.name) / \(song.artists)",
+                        level: .warn)
+                    self.finishUnrecoverablePlaybackFailure(
+                        song: song,
+                        reason: reason,
+                        allowCrossPlatformFallback: false
+                    )
                     return
                 }
+                self.crossPlatformFallbackPendingCandidates = pending
                 self.queue[self.currentIndex] = replacement
                 self.crossPlatformFallbackTriedSources.insert(replacement.source.rawValue)
-                ToastCenter.shared.show("当前平台无法播放，已切换到\(self.platformName(for: replacement.source))继续尝试", duration: 3)
+                BeansLogger.shared.log(
+                    "跨平台候选：\(song.name) -> \(replacement.source.rawValue) \(replacement.name)（备选\(pending.count)个）",
+                    level: .info)
                 // 不能只将候选曲目交给第三方解析：当用户选择官方播放，或其他平台
                 // 本身可正常返回地址时，也应能完成兜底播放。
                 self.loadCurrent(resumeAt: resume)
@@ -2404,7 +2453,11 @@ final class PlayerManager: NSObject, ObservableObject {
         return true
     }
 
-    private func matchingSong(_ sourceSong: Song, on source: SongSource) async -> Song? {
+    /// build72：返回该平台最多 3 个匹配候选（按匹配分排序），
+    /// 搜索 8 秒超时——一个平台搜索挂住不能拖住整轮匹配
+    /// 到 20 秒看门狗被取消。搜索条数 12 -> 30，同名歌多时
+    /// 原唱版本常排在 12 名开外。
+    private func matchingSongs(_ sourceSong: Song, on source: SongSource) async -> [Song] {
         // build71：搜索词去掉（Live）这类版本后缀、只带第一位
         // 歌手，带后缀和斜杠双歌手搜别家常常整批为空。
         var strippedName = sourceSong.name
@@ -2421,63 +2474,92 @@ final class PlayerManager: NSObject, ObservableObject {
         let keyword = [strippedName.isEmpty ? sourceSong.name : strippedName, firstArtist]
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        guard !keyword.isEmpty else { return nil }
+        guard !keyword.isEmpty else { return [] }
 
-        let candidates: [Song]
-        switch source {
-        case .netease:
-            candidates = (try? await NetEaseAPI.shared.search(keyword: keyword, limit: 12)) ?? []
-        case .qq:
-            candidates = (try? await QQMusicAPI.shared.searchSongs(keyword: keyword, limit: 12)) ?? []
-        case .kugou:
-            candidates = (try? await KugouMusicAPI.shared.searchSongs(keyword: keyword, limit: 12)) ?? []
-        case .kuwo:
-            candidates = (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: keyword, limit: 12)) ?? []
-        case .migu:
-            candidates = (try? await AdditionalCatalogSearchAPI.searchMigu(keyword: keyword, limit: 12)) ?? []
-        case .qishui:
-            candidates = (try? await QishuiAPI.shared.searchSongs(keyword: keyword, limit: 12)) ?? []
-        case .bilibili:
-            candidates = (try? await BilibiliAPI.shared.searchSongs(keyword: keyword, limit: 12)) ?? []
-        case .bodian:
-            candidates = (try? await BodianMusicAPI.shared.searchSongs(keyword: keyword, limit: 12)) ?? []
-        case .bodian:
-            candidates = (try? await BodianMusicAPI.shared.searchSongs(keyword: keyword, limit: 12)) ?? []
-        case .webdav: candidates = []
-        }
-        return bestMatchingSong(for: sourceSong, in: candidates)
-    }
-
-    private func bestMatchingSong(for source: Song, in candidates: [Song]) -> Song? {
-        let title = normalizedTrackText(source.name)
-        guard !title.isEmpty else { return nil }
-        let sourceArtists = artistTokens(source.artists)
-        return candidates.compactMap { candidate -> (Song, Int)? in
-            guard normalizedTrackText(candidate.name) == title else { return nil }
-            let candidateArtists = artistTokens(candidate.artists)
-            guard sourceArtists.isEmpty || candidateArtists.isEmpty || !sourceArtists.isDisjoint(with: candidateArtists) else {
+        let candidates: [Song] = await withTaskGroup(of: [Song]?.self) { group in
+            group.addTask {
+                switch source {
+                case .netease:
+                    return (try? await NetEaseAPI.shared.search(keyword: keyword, limit: 30)) ?? []
+                case .qq:
+                    return (try? await QQMusicAPI.shared.searchSongs(keyword: keyword, limit: 30)) ?? []
+                case .kugou:
+                    return (try? await KugouMusicAPI.shared.searchSongs(keyword: keyword, limit: 30)) ?? []
+                case .kuwo:
+                    return (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: keyword, limit: 30)) ?? []
+                case .migu:
+                    return (try? await AdditionalCatalogSearchAPI.searchMigu(keyword: keyword, limit: 30)) ?? []
+                case .qishui:
+                    return (try? await QishuiAPI.shared.searchSongs(keyword: keyword, limit: 30)) ?? []
+                case .bilibili:
+                    return (try? await BilibiliAPI.shared.searchSongs(keyword: keyword, limit: 30)) ?? []
+                case .bodian:
+                    return (try? await BodianMusicAPI.shared.searchSongs(keyword: keyword, limit: 30)) ?? []
+                case .webdav:
+                    return []
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
                 return nil
             }
+            for await value in group {
+                group.cancelAll()
+                return value ?? []
+            }
+            return []
+        }
+        return bestMatchingSongs(for: sourceSong, in: candidates)
+    }
+
+    private func bestMatchingSongs(for source: Song, in candidates: [Song]) -> [Song] {
+        let title = normalizedTrackText(source.name)
+        guard !title.isEmpty else { return [] }
+        let sourceArtists = artistTokens(source.artists)
+        let scored: [(Song, Int)] = candidates.compactMap { candidate -> (Song, Int)? in
+            let candidateTitle = normalizedTrackText(candidate.name)
+            // build72：标题相等，或一方包含另一方（如别家多了
+            // 版本后缀）都算候选，相等分更高；此前严格相等，
+            // “太聪明 (Live)”对别家“太聪明”整批匹配不到。
+            let titleScore: Int
+            if candidateTitle == title {
+                titleScore = 100
+            } else if !candidateTitle.isEmpty,
+                      candidateTitle.contains(title) || title.contains(candidateTitle) {
+                titleScore = 60
+            } else {
+                return nil
+            }
+            let candidateArtists = artistTokens(candidate.artists)
+            let artistMatched = !sourceArtists.intersection(candidateArtists).isEmpty
+            guard sourceArtists.isEmpty || candidateArtists.isEmpty || artistMatched else {
+                return nil
+            }
+            // 标题只是包含关系时必须歌手对上，避免同名翻唱。
+            guard titleScore == 100 || artistMatched else { return nil }
             let durationDifference = abs(source.duration - candidate.duration)
             // build71：歌名+歌手都对上时放宽时长。Apple Music 的
             // Live/串场曲时长常和别家差几十秒甚至只有几十秒，
             // 旧版差 12 秒就整批匹配不到、兜底等于没兜。
-            let artistMatched = !sourceArtists.intersection(candidateArtists).isEmpty
             let durationOK = source.duration <= 0 || candidate.duration <= 0
                 || durationDifference <= 12
                 || (artistMatched && (source.duration < 60 || durationDifference <= 120))
             guard durationOK else { return nil }
             let artistScore = sourceArtists.intersection(candidateArtists).count * 60
             let durationPenalty = min(Int(durationDifference.rounded()), 90)
-            return (candidate, 100 + artistScore - durationPenalty)
+            return (candidate, titleScore + artistScore - durationPenalty)
         }
-        .max { $0.1 < $1.1 }?
-        .0
+        var seen = Set<String>()
+        return scored
+            .sorted { $0.1 > $1.1 }
+            .compactMap { seen.insert($0.0.identityKey).inserted ? $0.0 : nil }
+            .prefix(3)
+            .map { $0 }
     }
 
     private func normalizedTrackText(_ value: String) -> String {
         var result = value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-        for marker in ["(live)", "（live）", "live", "(remix)", "（remix）", "remix", "(dj)", "（dj）", "dj"] {
+        for marker in ["live版", "现场版", "伴奏版", "remix版", "dj版", "(live)", "（live）", "live", "(remix)", "（remix）", "remix", "(dj)", "（dj）", "dj", "伴奏", "现场"] {
             result = result.replacingOccurrences(of: marker, with: "", options: .caseInsensitive)
         }
         return result
@@ -2511,6 +2593,7 @@ final class PlayerManager: NSObject, ObservableObject {
         crossPlatformFallbackOriginKey = nil
         crossPlatformFallbackTriedSources.removeAll()
         crossPlatformFallbackInFlightSongKey = nil
+        crossPlatformFallbackPendingCandidates.removeAll()
     }
 
     private func playbackFailureMessage(for song: Song, reason: String, english: Bool = false) -> String {
