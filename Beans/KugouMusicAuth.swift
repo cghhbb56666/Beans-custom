@@ -63,6 +63,25 @@ final class KugouMusicAuth: ObservableObject {
         save(next)
     }
 
+    /// build73：酷狗现在是插件登录（账号页显示已登录），但漫游/每日
+    /// 大卡走的还是原生 KugouMusicAuth，两边登录态不通，用户点漫游
+    /// 被误报「请先登录酷狗音乐」。插件凭证键名与原生一致
+    /// （userid/token/nickname/avatar/vipType + 设备字段），直接同步。
+    func importPluginCredentials(_ credentials: [String: String]) {
+        let userId = (credentials["userid"] ?? credentials["user_id"] ?? "").filter(\.isNumber)
+        let token = credentials["token"] ?? ""
+        guard !userId.isEmpty, userId != "0", !token.isEmpty else { return }
+        guard !(isLoggedIn && self.userId == userId && self.token == token) else { return }
+        var next = auth
+        for (key, value) in credentials where !value.isEmpty {
+            next[key] = value
+        }
+        next["userid"] = userId
+        next["token"] = token
+        _ = Self.ensureDevice(&next)
+        save(next)
+    }
+
     func saveDeviceDFID(_ dfid: String) {
         guard !dfid.isEmpty else { return }
         guard auth["dfid"] != dfid else { return }

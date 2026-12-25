@@ -3233,6 +3233,12 @@ struct DiscoverView: View {
     }
 
     private func startKugouPersonalFM() {
+        // build73：插件已登录但原生登录态还没同步时，点漫游前先同步，
+        // 不误报未登录。
+        if !KugouMusicAuth.shared.isLoggedIn,
+           let account = pluginRegistry.account(for: "kugou") {
+            KugouMusicAuth.shared.importPluginCredentials(account.credentials)
+        }
         guard KugouMusicAuth.shared.isLoggedIn else {
             ToastCenter.shared.show("请先登录酷狗音乐")
             return

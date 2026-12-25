@@ -333,6 +333,11 @@ final class PluginPlatformRegistry: ObservableObject {
         for platform in platforms where platform.pluginID != nil {
             guard let account = account(for: platform.id),
                   let runtime = runtime(for: platform) else { continue }
+            // build73：酷狗漫游/每日大卡走原生登录态，插件登录后同步过去，
+            // 不然账号页已登录、点漫游却报未登录。
+            if platform.id == "kugou" {
+                KugouMusicAuth.shared.importPluginCredentials(account.credentials)
+            }
             if hasAuth(platform, "restoreSession") {
                 _ = try? await runtime.invoke(
                     source: platform.id, capability: "auth@1", member: "restoreSession",
@@ -389,6 +394,9 @@ final class PluginPlatformRegistry: ObservableObject {
         }
         let nickname = value["nickname"]?.string ?? credentials["nickname"] ?? platform.name
         saveAccount(PluginAccount(credentials: credentials, nickname: nickname), for: platform.id)
+        if platform.id == "kugou" {
+            KugouMusicAuth.shared.importPluginCredentials(credentials)
+        }
     }
 
     struct QRCode {
