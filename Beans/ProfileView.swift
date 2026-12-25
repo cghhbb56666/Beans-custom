@@ -2205,6 +2205,8 @@ struct SettingsView: View {
         if showAccountSettings || showAppearanceSettings || showPlatformSettings {
             SettingsCatalogGroup {
                 if showAccountSettings { pluginSection }
+                if showAccountSettings { catalogDivider }
+                if showAccountSettings { thirdPartySourceSection }
                 if showAccountSettings && (showAppearanceSettings || showPlatformSettings) { catalogDivider }
                 if showAppearanceSettings { appearanceSection }
                 if showAppearanceSettings && showPlatformSettings { catalogDivider }
@@ -2456,6 +2458,41 @@ struct SettingsView: View {
                         .font(BeansFont.appFont(11))
                         .foregroundStyle(pluginRegistry.pluginUpdateCount > 0
                                          ? Color.red : Color.beansComment)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.beansComment.opacity(0.65))
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GlassPressButtonStyle(scale: 0.98))
+    }
+
+    /// build68：第三方音源添加入口加回（管理页一直在，但入口
+    /// 按钮此前没了，用户找不到地方加音源）。支持粘贴/网址/文件导入。
+    private var thirdPartySourceSection: some View {
+        Button {
+            BeansHaptics.tap()
+            showSourceManager = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Color.beansAmber)
+                    .frame(width: 30)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(beansLocalized("第三方音源", "Third-party Sources"))
+                        .font(BeansFont.appFont(15, .semibold))
+                        .foregroundStyle(Color.beansLabel)
+                    let enabledCount = sourceStore.sources.filter(\.enabled).count
+                    Text(enabledCount > 0
+                         ? "已启用 \(enabledCount) 个 · 点进去添加 / 管理"
+                         : "还没添加 · 点进去粘贴 / 网址 / 文件导入")
+                        .font(BeansFont.appFont(11))
+                        .foregroundStyle(Color.beansComment)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")

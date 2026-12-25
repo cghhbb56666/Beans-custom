@@ -30,7 +30,7 @@ struct ThirdPartySourceManagerSheet: View {
                 .beansAdaptiveContentWidth()
             }
             .background(GlassBackdrop())
-            .navigationTitle(beansLocalized("插件", "Plugins"))
+            .navigationTitle(beansLocalized("第三方音源", "Third-party Sources"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
