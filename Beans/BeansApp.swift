@@ -52,6 +52,8 @@ struct BeansApp: App {
         // fallback background and then switch to the restored wallpaper,
         // which was visible as a brief flash on every launch.
         ThemeStore.shared.restoreWallpapersIfNeeded()
+        // build69: end any leftover lock-screen Live Activity from older builds.
+        Task { @MainActor in BeansNowPlayingLiveActivity.shared.endExistingActivities() }
     }
 
     var body: some Scene {
