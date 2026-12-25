@@ -872,7 +872,10 @@ enum LyricParser {
         var lines: [LyricLine] = []
         for line in raw.components(separatedBy: .newlines) {
             parseTimes(in: line).forEach { time in
+                // build70：酷我 newlyric 每字带 <起始,时长> 标签，不剥掉
+                // 播放页会把标签原样显示出来。
                 let text = line.replacingOccurrences(of: #"\[\d{2}:\d{2}(\.\d{1,3})?\]"#, with: "", options: .regularExpression)
+                    .replacingOccurrences(of: #"<\d+,-?\d+(?:,-?\d+)?>"#, with: "", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 lines.append(LyricLine(time: max(0, time + offset), text: text))
             }

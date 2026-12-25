@@ -27,6 +27,7 @@ struct ReferencePlaybackView: View {
 
     let song: Song?
     let lyrics: [LyricLine]
+    var lyricsLoading: Bool = false
     @Binding var showLyrics: Bool
     @Binding var showQueue: Bool
     let onFavorite: () -> Void
@@ -62,6 +63,7 @@ struct ReferencePlaybackView: View {
     init(
         song: Song?,
         lyrics: [LyricLine],
+        lyricsLoading: Bool = false,
         showLyrics: Binding<Bool>,
         showQueue: Binding<Bool>,
         onFavorite: @escaping () -> Void,
@@ -74,6 +76,7 @@ struct ReferencePlaybackView: View {
     ) {
         self.song = song
         self.lyrics = lyrics
+        self.lyricsLoading = lyricsLoading
         self._showLyrics = showLyrics
         self._showQueue = showQueue
         self.onFavorite = onFavorite
@@ -247,7 +250,7 @@ struct ReferencePlaybackView: View {
             .padding(.top, 22)
             .modifier(AppleMusicLayoutTransform(entry: layoutEntry(.title)))
 
-            MiniLyricsPreview(lines: previewLyrics, primary: primaryColor, secondary: secondaryColor) {
+            MiniLyricsPreview(lines: previewLyrics, primary: primaryColor, secondary: secondaryColor, loading: lyricsLoading) {
                 BeansHaptics.tap()
                 showLyrics = true
             }
@@ -606,7 +609,7 @@ struct ReferencePlaybackView: View {
             Image(systemName: "quote.bubble")
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(.white.opacity(0.42))
-            Text("暂无歌词")
+            Text(lyricsLoading ? "歌词加载中…" : "暂无歌词")
                 .font(BeansFont.appFont(15, .semibold))
                 .foregroundStyle(.white.opacity(0.86))
             Text("点击封面区域返回歌曲页面")
@@ -1685,13 +1688,14 @@ private struct MiniLyricsPreview: View {
     let lines: [LyricLine]
     let primary: Color
     let secondary: Color
+    var loading: Bool = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             VStack(spacing: 8) {
                 if lines.isEmpty {
-                    Text("暂无歌词")
+                    Text(loading ? "歌词加载中…" : "暂无歌词")
                         .font(BeansFont.appFont(15, .semibold))
                         .foregroundStyle(secondary.opacity(0.54))
                 } else {

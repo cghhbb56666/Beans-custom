@@ -6,7 +6,9 @@ import Foundation
 /// 找不到像样的就不硬塞，避免把别人的歌词安到这首歌上。
 enum CrossPlatformLyricFallback {
 static func lyric(for song: Song) async -> String? {
-let keyword = "\(song.name) \(song.artists)"
+// build70：搜索词去掉（DJ钓鱼佬版）这类版本后缀，别家平台按原名
+// 才搜得到；匹配时仍按规范化歌名+歌手+时长挑最像的。
+let keyword = "\(strippedVersionName(song.name)) \(song.artists)"
 .trimmingCharacters(in:.whitespacesAndNewlines)
 guard !song.name.trimmingCharacters(in:.whitespaces).isEmpty else { return nil}
 
@@ -80,7 +82,17 @@ score += 2
 } else if diff <= 8 {
 score += 1
 } else if diff > 20 {
+// build70：DJ/慢摇等版本时长能比原版差 25 秒以上，歌名规范化后
+// 相等且歌手对得上时仍借原版歌词（扣 1 分，时长接近的优先）；
+// 歌名只是包含关系时仍按旧规则拒绝，避免借错歌。
+let exactName = name == targetName
+let artistMatched = !targetArtists.isEmpty && !artists.isEmpty
+&& !targetArtists.intersection(artists).isEmpty
+if exactName && artistMatched && diff <= 60 {
+score -= 1
+} else {
 continue
+}
 }
 }
 if best == nil || score > best!.score {
@@ -89,6 +101,20 @@ best = (candidate, score)
 }
 guard let best, best.score >= 6 else { return nil}
 return best.song
+}
+
+/// 去掉歌名里的括号版本说明，作跨平台搜索词用。
+private static func strippedVersionName(_ text: String) -> String {
+var value = text
+let pairs: [(String, String)] = [("(", ")"), ("（", "）"), ("[", "]"), ("【", "】")]
+for pair in pairs {
+while let open = value.range(of: pair.0),
+let close = value.range(of: pair.1, range: open.upperBound..<value.endIndex) {
+value.removeSubrange(open.lowerBound..<close.upperBound)
+}
+}
+let stripped = value.trimmingCharacters(in: .whitespacesAndNewlines)
+return stripped.isEmpty ? text : stripped
 }
 
 /// 去掉括号里的版本说明和标点空格再比歌名（“（越南鼓版）”这类尾巴不挡匹配）。

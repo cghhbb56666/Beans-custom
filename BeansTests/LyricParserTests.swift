@@ -39,6 +39,15 @@ final class LyricParserTests: XCTestCase {
         XCTAssertEqual(line?.words?.first?.start ?? -1, 0.29, accuracy: 0.001)
     }
 
+    func testKuwoWordTagsAreStrippedFromLineText() {
+        // 酷我 newlyric 逐字标签 <起始,时长> 不能原样显示（build70）。
+        let raw = "[00:00.000]<9,-9>玫<10,-8>瑰<11,-7>也<12,-6>曾\n[00:09.330]<2970,-2970>伤<2490,-1830>了"
+        let lines = LyricParser.parse(raw)
+
+        XCTAssertEqual(lines.map(\.text), ["玫瑰也曾", "伤了"])
+        XCTAssertEqual(lines.last?.time ?? -1, 9.33, accuracy: 0.001)
+    }
+
     func testPlainLRCKeepsLineFallback() {
         let lines = LyricParser.parse("[00:01.00]plain line\n[00:03.00]next")
 

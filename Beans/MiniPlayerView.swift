@@ -179,6 +179,10 @@ struct MiniPlayerView: View {
             raw = try? await QishuiAPI.shared.lyric(for: song)
         } else if song.source == .netease {
             raw = try? await NetEaseAPI.shared.lyric(id: song.id)
+        } else if song.source == .kuwo || song.source == .migu {
+            raw = try? await AdditionalCatalogSearchAPI.lyric(for: song)
+        } else if song.source == .bodian, let bodianID = song.bodianID {
+            raw = try? await BodianMusicAPI.shared.lyricText(musicID: bodianID)
         }
         guard !Task.isCancelled, let raw else { return }
         guard player.currentSong?.identityKey == identity else { return }

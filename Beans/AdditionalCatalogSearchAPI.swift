@@ -322,16 +322,15 @@ enum AdditionalCatalogSearchAPI {
     static func lyric(for song: Song) async throws -> String {
         switch song.source {
         case .kuwo:
-            // The mobile endpoint returns plain timed lines and is more stable
-            // than the encrypted desktop response. Retry it before decoding
-            // the legacy response so transient empty payloads do not hide lyrics.
-            for _ in 0..<3 {
-                if let lyric = try? await kuwoFallbackLyric(songID: song.id),
-                   !LyricParser.parse(lyric).isEmpty {
-                    return lyric
-                }
+            // build70：先走 newlyric 接口。移动端 songinfoandlrc 对不少歌
+            // （如 DJ 版）直接返回 data:null/status:301，旧顺序先重试它
+            // 3x3 次才轮到 newlyric，播放页长时间“暂无歌词”；实测
+            // newlyric 对这类歌有完整歌词。移动端只作兜底。
+            if let lyric = try? await kuwoLyric(songID: song.id),
+               LyricParser.parse(lyric).contains(where: { !$0.text.isEmpty }) {
+                return lyric
             }
-            let lyric = try await kuwoLyric(songID: song.id)
+            let lyric = try await kuwoFallbackLyric(songID: song.id)
             guard !LyricParser.parse(lyric).isEmpty else {
                 throw AdditionalCatalogSearchError.invalidResponse
             }
@@ -678,22 +677,38 @@ enum AdditionalCatalogSearchAPI {
 
     private static func inflateZlib(_ data: Data) -> Data? {
         guard !data.isEmpty else { return nil }
-        var capacity = max(data.count * 8, 64 * 1024)
-        while capacity <= 8 * 1024 * 1024 {
-            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
-            defer { buffer.deallocate() }
-            let count = data.withUnsafeBytes { source in
-                compression_decode_buffer(
-                    buffer,
-                    capacity,
-                    source.bindMemory(to: UInt8.self).baseAddress!,
-                    data.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
+        // build70：Compression 框架的 COMPRESSION_ZLIB 只吃裸 DEFLATE，
+        // 酷我 newlyric 返回的是带 2 字节头（0x78..）+ 4 字节 Adler32
+        // 尾的 zlib 包装数据，直接喂进去永远解压失败，这条歌词路一直
+        // 走不通。先剥包装再解，剥不了再按原样试。
+        var payload = data
+        if data.count > 6, data[data.startIndex] == 0x78 {
+            payload = Data(data.dropFirst(2).dropLast(4))
+        }
+        for candidate in [payload, data] where !candidate.isEmpty {
+            var capacity = max(candidate.count * 8, 64 * 1024)
+            while capacity <= 8 * 1024 * 1024 {
+                let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+                let count = candidate.withUnsafeBytes { source in
+                    compression_decode_buffer(
+                        buffer,
+                        capacity,
+                        source.bindMemory(to: UInt8.self).baseAddress!,
+                        candidate.count,
+                        nil,
+                        COMPRESSION_ZLIB
+                    )
+                }
+                // count == capacity 可能被截断，放大重试而不是返回残缺数据。
+                if count > 0, count < capacity {
+                    let result = Data(bytes: buffer, count: count)
+                    buffer.deallocate()
+                    return result
+                }
+                buffer.deallocate()
+                if count == 0 { break }
+                capacity *= 2
             }
-            if count > 0 { return Data(bytes: buffer, count: count) }
-            capacity *= 2
         }
         return nil
     }

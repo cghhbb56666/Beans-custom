@@ -17,6 +17,14 @@ struct PlayerView: View {
     @AppStorage("beans.favoriteDestination") private var favoriteDestinationRaw = FavoriteDestination.local.rawValue
 
     @State private var lyrics: [LyricLine] = []
+    /// build70：正在为哪首歌加载歌词。加载中显示“歌词加载中…”而不是
+    /// 直接“暂无歌词”，免得切歌后歌词还没回来就误报没有。
+    @State private var lyricsLoadingSongKey: String?
+    private var lyricsLoading: Bool {
+        lyrics.isEmpty
+            && lyricsLoadingSongKey != nil
+            && lyricsLoadingSongKey == song?.identityKey
+    }
     @State private var showLyrics = false
     @AppStorage("beans.player.lastLyricsPage") private var lastLyricsPage = false
     @State private var showQueue = false
@@ -700,6 +708,7 @@ struct PlayerView: View {
                     ReferencePlaybackView(
                         song: song,
                         lyrics: lyrics,
+                        lyricsLoading: lyricsLoading,
                         showLyrics: $showLyrics,
                         showQueue: $showAppleMusicQueue,
                         onFavorite: {
@@ -886,7 +895,15 @@ struct PlayerView: View {
                     }
                 }
             }
+            if !songKey.isEmpty {
+                await MainActor.run { lyricsLoadingSongKey = songKey }
+            }
             await loadLyrics()
+            await MainActor.run {
+                if lyricsLoadingSongKey == songKey {
+                    lyricsLoadingSongKey = nil
+                }
+            }
             await extractCoverPalette()
         }
         .onChange(of: layoutData) { newValue in
@@ -2353,7 +2370,7 @@ struct PlayerView: View {
             Image(systemName: "quote.bubble")
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(albumArtistForeground.opacity(0.5))
-            Text("暂无歌词")
+            Text(lyricsLoading ? "歌词加载中…" : "暂无歌词")
                 .font(BeansFont.appFont(15, .semibold))
                 .foregroundStyle(albumTitleForeground.opacity(0.9))
             Text("点击封面区域返回歌曲页面")
@@ -3142,7 +3159,7 @@ struct PlayerView: View {
                 Image(systemName: "quote.bubble")
                     .font(.system(size: 30, weight: .light))
                     .foregroundStyle(palette.secondary.opacity(0.7))
-                Text("暂无歌词")
+                Text(lyricsLoading ? "歌词加载中…" : "暂无歌词")
                     .font(BeansFont.appFont(14, .medium))
                     .foregroundStyle(palette.text)
                 Text("点击左上角封面返回专辑视图")

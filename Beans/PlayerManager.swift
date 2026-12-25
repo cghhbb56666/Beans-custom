@@ -3356,6 +3356,10 @@ final class PlayerManager: NSObject, ObservableObject {
                 if let bodianID = song.bodianID {
                     raw = (try? await BodianMusicAPI.shared.lyricText(musicID: bodianID)) ?? nil
                 } else { raw = nil }
+            case .kuwo, .migu:
+                // build70：锁屏歌词此前没接酷我/咪咕本平台歌词，只能靠
+                // 跨平台兜底，DJ 版等时长差大的直接没锁屏歌词。
+                raw = (try? await AdditionalCatalogSearchAPI.lyric(for: song)) ?? nil
             default:
                 raw = nil
             }
