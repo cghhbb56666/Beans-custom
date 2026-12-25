@@ -302,7 +302,34 @@ final class PluginPlatformRegistry: ObservableObject {
 
     func account(for sourceID: String) -> PluginAccount? {
         guard let data = UserDefaults.standard.data(forKey: accountKey(sourceID)) else { return nil }
-        return try? JSONDecoder().decode(PluginAccount.self, from: data)
+        if let account = try? JSONDecoder().decode(PluginAccount.self, from: data) {
+            return account
+        }
+        // build76：旧存档 credentials 里混有数字/布尔、或 nickname
+        // 缺失时严格解码整份失败，账号页明明登录过、漫游却查不到
+        // 账号报未登入。容错解析：标量一律转字符串，昵称缺失用占位。
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        var credentials: [String: String] = [:]
+        if let dict = raw["credentials"] as? [String: Any] {
+            for (key, value) in dict {
+                switch value {
+                case let text as String: credentials[key] = text
+                case let number as NSNumber: credentials[key] = number.stringValue
+                default: break
+                }
+            }
+        }
+        let nickname = (raw["nickname"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "已登录"
+        guard !credentials.isEmpty else { return nil }
+        return PluginAccount(credentials: credentials, nickname: nickname)
+    }
+
+    /// 装了该平台插件（不管宿主账号记录在不在）。插件自己可能
+    /// 在私有存储里持有登录态，漫游/每日应走插件通道试，
+    /// 不能只凭宿主账号记录报未登入（build76）。
+    func hasInstalledPlugin(_ platformID: String) -> Bool {
+        platform(id: platformID)?.pluginID != nil
     }
 
     /// build74：多平台未登录一起修。插件是登录入口，但首页漫游/
@@ -385,31 +412,51 @@ final class PluginPlatformRegistry: ObservableObject {
     }
 
     /// 启动后把已保存的插件登录态喂回插件，并刷新昵称。
+    /// build76：宿主账号记录缺失/不全时也向插件问 getProfile——
+    /// 插件私有存储里可能还持有登录态（账号页显示已登录、漫游
+    /// 却报未登入就是这么来的）。问到资料就回填账号记录并同步
+    /// 原生登录态，不用用户重新登录。
     private func restoreSessions() async {
         for platform in platforms where platform.pluginID != nil {
-            guard let account = account(for: platform.id),
-                  let runtime = runtime(for: platform) else { continue }
-            // build73/74：各平台漫游/每日大卡走原生登录态，插件登录后
-            // 同步过去，不然账号页已登录、点漫游却报未登录。
-            Self.syncNativeLogin(platformID: platform.id,
-                                 credentials: account.credentials,
-                                 nickname: account.nickname)
-            if hasAuth(platform, "restoreSession") {
-                _ = try? await runtime.invoke(
-                    source: platform.id, capability: "auth@1", member: "restoreSession",
-                    [.object(account.credentials.mapValues { .string($0) })]
-                )
+            guard let runtime = runtime(for: platform) else { continue }
+            let saved = account(for: platform.id)
+            if let saved {
+                Self.syncNativeLogin(platformID: platform.id,
+                                     credentials: saved.credentials,
+                                     nickname: saved.nickname)
+                if hasAuth(platform, "restoreSession") {
+                    _ = try? await runtime.invoke(
+                        source: platform.id, capability: "auth@1", member: "restoreSession",
+                        [.object(saved.credentials.mapValues { .string($0) })]
+                    )
+                }
             }
-            if hasAuth(platform, "getProfile"),
-               let value = try? await runtime.invoke(
-                   source: platform.id, capability: "auth@1", member: "getProfile",
-                   [.object(account.credentials.mapValues { .string($0) })]
-               ),
-               let nickname = value["nickname"]?.string, !nickname.isEmpty,
-               nickname != account.nickname {
-                saveAccount(PluginAccount(credentials: account.credentials, nickname: nickname),
+            guard hasAuth(platform, "getProfile"),
+                  let value = try? await runtime.invoke(
+                      source: platform.id, capability: "auth@1", member: "getProfile",
+                      [.object((saved?.credentials ?? [:]).mapValues { .string($0) })]
+                  ) else { continue }
+            let nickname = value["nickname"]?.string
+            let profileID = value["userId"]?.string ?? value["userid"]?.string
+                ?? value["uin"]?.string ?? value["id"]?.string
+            guard (nickname?.isEmpty == false) || (profileID?.isEmpty == false)
+            else { continue }
+            var credentials = saved?.credentials ?? [:]
+            if let profileID, !profileID.isEmpty, profileID != "0" {
+                if (credentials["userid"] ?? "").isEmpty { credentials["userid"] = profileID }
+                if (credentials["uin"] ?? "").isEmpty { credentials["uin"] = profileID }
+            }
+            let nextNickname = (nickname?.isEmpty == false ? nickname : nil)
+                ?? saved?.nickname ?? platform.name
+            if saved == nil || credentials != saved?.credentials
+                || nextNickname != saved?.nickname {
+                saveAccount(PluginAccount(credentials: credentials,
+                                          nickname: nextNickname),
                             for: platform.id)
             }
+            Self.syncNativeLogin(platformID: platform.id,
+                                 credentials: credentials,
+                                 nickname: nextNickname)
         }
     }
 
@@ -598,13 +645,11 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 插件取流（playback.audio@1.getAudioSource，最高档优先）。
     /// 插件拿不到时返回 nil，播放器再走原有兜底匹配。
     func pluginPlaybackURL(for song: Song) async -> URL? {
-        // Apple Music 是 DRM，插件给的至多是试听片段，播出来
-        // 也不正常（2026-12-21 用户反馈）。直接返回 nil，让
-        // 播放器跨平台匹配同名整首歌播（build42/44 的路子，
-        // build48 插件优先取流把它盖掉了）。
-        if Self.pluginSongItem(forKey: song.identityKey)?.platformID == "applemusic" {
-            return nil
-        }
+        // build76：此前硬拦 Apple Music 插件取流、逼它跨平台
+        // 匹配别家同名歌，原生登录态一不通就一路失败跳到酷狗
+        // （用户反馈 Apple 直接跳酷狗；Coda 里正常正是走插件
+        // getAudioSource）。现在 Apple 也先走插件最高档取流，
+        // 插件明确不用试听片段；拿不到再由播放器跨平台兜底。
         // build70：取流前先等插件运行时启动+登录态恢复完成。此前刚打开
         // App / 插件刚重启时就点歌（或预取下一首），插件里还没喂回
         // 登录态，按匿名取流，VIP 歌整批播不了还误报登录过期——

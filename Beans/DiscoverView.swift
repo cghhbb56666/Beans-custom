@@ -1880,7 +1880,7 @@ struct DiscoverView: View {
         // 不让每日大卡空着/误报未登录。
         if songs.isEmpty,
            ["netease", "qq", "kugou", "qishui", "bodian"].contains(platformID),
-           pluginRegistry.account(for: platformID) != nil {
+           pluginRegistry.hasInstalledPlugin(platformID) {
             return await pluginRegistry.dailySongs(platformID: platformID)
         }
         return songs
@@ -2315,7 +2315,7 @@ struct DiscoverView: View {
                     ) {
                         startBodianPersonalFM()
                     }
-                    if !bodianAPI.isLoggedIn, pluginRegistry.account(for: "bodian") == nil {
+                    if !bodianAPI.isLoggedIn, !pluginRegistry.hasInstalledPlugin("bodian") {
                         neteaseRecommendationCard(
                             title: "登录波点音乐",
                             subtitle: "扫码登录后开启漫游",
@@ -2645,7 +2645,7 @@ struct DiscoverView: View {
                 HStack(spacing: 8) {
                     Text(platform.name)
                         .font(BeansFont.appFont(17, .bold))
-                    Text(loggedIn ? "已登录" : "未登录")
+                    Text(loggedIn ? "已登录" : (platform.pluginID != nil ? "插件通道" : "未登录"))
                         .font(BeansFont.appFont(13))
                         .foregroundStyle(loggedIn ? Color.green : Color.secondary)
                 }
@@ -2710,6 +2710,20 @@ struct DiscoverView: View {
     private func aggregateRoamingSongs(platformID: String,
                                        daily: Bool) async -> [Song] {
         pluginRegistry.syncNativeLogin(platformID: platformID)
+        let songs = await aggregateRoamingNativeSongs(platformID: platformID, daily: daily)
+        // build76：原生登录态不通/拉空时走插件通道兜底，
+        // 不让已装插件的平台在聚合里整栏落空像未登入。
+        if songs.isEmpty, pluginRegistry.hasInstalledPlugin(platformID),
+           ["netease", "qq", "kugou", "qishui", "bodian"].contains(platformID) {
+            return daily
+                ? await pluginRegistry.dailySongs(platformID: platformID)
+                : await pluginRegistry.roamingSongs(platformID: platformID)
+        }
+        return songs
+    }
+
+    private func aggregateRoamingNativeSongs(platformID: String,
+                                             daily: Bool) async -> [Song] {
         switch platformID {
         case "netease" where auth.isLoggedIn:
             return daily
@@ -3002,7 +3016,7 @@ struct DiscoverView: View {
     private func startBodianPersonalFM() {
         pluginRegistry.syncNativeLogin(platformID: "bodian")
         guard bodianAPI.isLoggedIn else {
-            if pluginRegistry.account(for: "bodian") != nil {
+            if pluginRegistry.hasInstalledPlugin("bodian") {
                 startPluginRoaming("bodian")
             } else {
                 showBodianLogin = true
@@ -3034,7 +3048,7 @@ struct DiscoverView: View {
             if !isNativeClean {
                 SectionHeader(title: "汽水漫游")
             }
-            if !qishuiAPI.isLoggedIn, pluginRegistry.account(for: "qishui") == nil {
+            if !qishuiAPI.isLoggedIn, !pluginRegistry.hasInstalledPlugin("qishui") {
                 neteaseRecommendationCard(
                     title: "登录汽水音乐",
                     subtitle: "扫码登录后开启漫游",
@@ -3128,7 +3142,7 @@ struct DiscoverView: View {
     private func startQQGuessYouLike() {
         pluginRegistry.syncNativeLogin(platformID: "qq")
         guard QQMusicAuth.shared.isLoggedIn else {
-            if pluginRegistry.account(for: "qq") != nil {
+            if pluginRegistry.hasInstalledPlugin("qq") {
                 startPluginRoaming("qq")
             } else {
                 ToastCenter.shared.show("请先登录 QQ 音乐")
@@ -3164,7 +3178,7 @@ struct DiscoverView: View {
     private func startQishuiDaily() {
         pluginRegistry.syncNativeLogin(platformID: "qishui")
         guard qishuiAPI.isLoggedIn else {
-            if pluginRegistry.account(for: "qishui") != nil {
+            if pluginRegistry.hasInstalledPlugin("qishui") {
                 openPluginDaily("qishui")
             } else {
                 showQishuiLogin = true
@@ -3204,7 +3218,7 @@ struct DiscoverView: View {
     private func startQishuiScene(_ scene: QishuiScene) {
         pluginRegistry.syncNativeLogin(platformID: "qishui")
         guard qishuiAPI.isLoggedIn else {
-            if pluginRegistry.account(for: "qishui") != nil {
+            if pluginRegistry.hasInstalledPlugin("qishui") {
                 startPluginRoaming("qishui")
             } else {
                 showQishuiLogin = true
@@ -3240,7 +3254,7 @@ struct DiscoverView: View {
     private func startPersonalFM() {
         pluginRegistry.syncNativeLogin(platformID: "netease")
         guard auth.isLoggedIn else {
-            if pluginRegistry.account(for: "netease") != nil {
+            if pluginRegistry.hasInstalledPlugin("netease") {
                 startPluginRoaming("netease")
             } else {
                 ToastCenter.shared.show("请先登录网易云音乐")
@@ -3279,7 +3293,7 @@ struct DiscoverView: View {
         // 不误报未登录。
         pluginRegistry.syncNativeLogin(platformID: "kugou")
         guard KugouMusicAuth.shared.isLoggedIn else {
-            if pluginRegistry.account(for: "kugou") != nil {
+            if pluginRegistry.hasInstalledPlugin("kugou") {
                 startPluginRoaming("kugou")
             } else {
                 ToastCenter.shared.show("请先登录酷狗音乐")
@@ -3312,7 +3326,7 @@ struct DiscoverView: View {
     private func startHeartbeatMode() {
         pluginRegistry.syncNativeLogin(platformID: "netease")
         guard let uid = auth.user?.uid else {
-            if pluginRegistry.account(for: "netease") != nil {
+            if pluginRegistry.hasInstalledPlugin("netease") {
                 startPluginRoaming("netease")
             } else {
                 ToastCenter.shared.show("请先登录网易云音乐")

@@ -1040,7 +1040,12 @@ final class PlayerManager: NSObject, ObservableObject {
             // 两轮叠加经常超过看门狗、用户看到的就是播不了。
             // 现在点开直接全平台并行匹配（网易云也在内），
             // 候选队列逐个试，最高音质优先不降音质。
-            if song.id < 0, song.source != .bilibili, song.source != .webdav {
+            // build76：Apple Music 先走下面正常链的插件取流
+            // （最高档），插件拿不到再跨平台兜底；此前点开就
+            // 跨平台匹配、失败一路跳到酷狗，用户看到的是
+            // Apple 根本播不了。其它负 id 平台维持直接匹配。
+            if song.id < 0, song.source != .bilibili, song.source != .webdav,
+               PluginPlatformRegistry.pluginSongItem(forKey: song.identityKey)?.platformID != "applemusic" {
                 let started = await MainActor.run { () -> Bool in
                     guard generation == self.loadGeneration,
                           self.currentSong?.identityKey == song.identityKey,
