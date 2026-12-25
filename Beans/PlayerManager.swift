@@ -1576,13 +1576,23 @@ final class PlayerManager: NSObject, ObservableObject {
         let targetName = normalized(name)
         guard !targetName.isEmpty else { return [] }
         var results: [Song] = []
-        let keyword = ([name, artists].filter { !$0.isEmpty }).joined(separator: " ")
+        // build70：搜索词去掉（DJ钓鱼佬版）这类版本后缀，别家平台按
+        // 原名才搜得到；带后缀搜常常整批为空，兜底等于没兜。
+        var strippedName = name
+        for suffix in ["（", "(", "[", "【"] {
+            if let range = strippedName.range(of: suffix) {
+                strippedName = String(strippedName[..<range.lowerBound])
+            }
+        }
+        strippedName = strippedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searchName = strippedName.isEmpty ? name : strippedName
+        let keyword = ([searchName, artists].filter { !$0.isEmpty }).joined(separator: " ")
         if !keyword.isEmpty,
            let found = try? await NetEaseAPI.shared.search(keyword: keyword, limit: 20) {
             results = found
         }
         if results.isEmpty,
-           let found = try? await NetEaseAPI.shared.search(keyword: name, limit: 20) {
+           let found = try? await NetEaseAPI.shared.search(keyword: searchName, limit: 20) {
             results = found
         }
         guard !results.isEmpty else { return [] }

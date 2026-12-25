@@ -520,6 +520,11 @@ final class PluginPlatformRegistry: ObservableObject {
         if Self.pluginSongItems[song.identityKey]?.platformID == "applemusic" {
             return nil
         }
+        // build70：取流前先等插件运行时启动+登录态恢复完成。此前刚打开
+        // App / 插件刚重启时就点歌（或预取下一首），插件里还没喂回
+        // 登录态，按匿名取流，VIP 歌整批播不了还误报登录过期——
+        // 账号页明明是登录状态。
+        await ensureReady()
         guard let entry = Self.pluginSongItems[song.identityKey],
               let platform = platform(id: entry.platformID), platform.enabled,
               registration(for: platform)?.has("playback.audio@1", "getAudioSource") == true,
@@ -539,17 +544,56 @@ final class PluginPlatformRegistry: ObservableObject {
         if let inFlight = playbackURLInFlight[cacheKey] {
             return await inFlight.value
         }
+        let savedCredentials = account(for: platform.id)?.credentials
+        let canRestore = hasAuth(platform, "restoreSession")
         let task = Task<URL?, Never> { [weak self] in
-            guard let value = try? await runtime.invoke(
-                source: platform.id, capability: "playback.audio@1",
-                member: "getAudioSource", [entry.item, .string(level)],
-                timeout: 20)
-            else { return nil }
-            let text = value["url"]?.string ?? value["address"]?.string
-                ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string
-                ?? value.string
-            guard let text, let url = URL(string: text),
-                  url.scheme?.hasPrefix("http") == true else { return nil }
+            func attempt() async -> (url: URL?, error: PluginError?) {
+                do {
+                    let value = try await runtime.invoke(
+                        source: platform.id, capability: "playback.audio@1",
+                        member: "getAudioSource", [entry.item, .string(level)],
+                        timeout: 20)
+                    let text = value["url"]?.string ?? value["address"]?.string
+                        ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string
+                        ?? value.string
+                    guard let text, let url = URL(string: text),
+                          url.scheme?.hasPrefix("http") == true else {
+                        return (nil, PluginError.host("no-stream", "插件没有返回播放地址"))
+                    }
+                    return (url, nil)
+                } catch {
+                    return (nil, error as? PluginError
+                        ?? PluginError.host("script", error.localizedDescription))
+                }
+            }
+            var result = await attempt()
+            if result.url == nil, let savedCredentials, !savedCredentials.isEmpty,
+               canRestore, let error = result.error {
+                // build70：像登录/权限问题时，把保存的登录态重新喂给
+                // 插件再试一次（插件重启后 session 丢失、宿主恢复
+                // 时机没赶上都会这样），别直接判定播不了。
+                let hint = (error.code + " " + error.message).lowercased()
+                let looksLikeAuth = ["auth", "login", "登录", "登入", "权限",
+                                     "no-stream", "会员"].contains { hint.contains($0) }
+                if looksLikeAuth {
+                    BeansLogger.shared.log(
+                        "插件取流失败像登录问题，恢复登录态重试：\(platform.id) \(song.name)｜\(error.code) \(error.message)",
+                        level: .warn)
+                    _ = try? await runtime.invoke(
+                        source: platform.id, capability: "auth@1",
+                        member: "restoreSession",
+                        [.object(savedCredentials.mapValues { .string($0) })])
+                    result = await attempt()
+                }
+            }
+            guard let url = result.url else {
+                if let error = result.error {
+                    BeansLogger.shared.log(
+                        "插件取流失败：\(platform.id) \(song.name)｜\(error.code) \(error.message)",
+                        level: .warn)
+                }
+                return nil
+            }
             BeansLogger.shared.log("插件取流：\(platform.id) \(level) \(song.name)", level: .info)
             await MainActor.run {
                 self?.playbackURLCache[cacheKey] = (url, Date())
@@ -853,6 +897,7 @@ final class PluginPlatformRegistry: ObservableObject {
 
     /// 点开插件歌单取歌（catalog@1.getPlaylistDetail）。
     func pluginPlaylistSongs(_ playlist: PluginHomePlaylist) async -> [Song] {
+        await ensureReady()
         guard let platform = platform(id: playlist.platformID),
               registration(for: platform)?.has("catalog@1", "getPlaylistDetail") == true,
               let runtime = runtime(for: platform),
