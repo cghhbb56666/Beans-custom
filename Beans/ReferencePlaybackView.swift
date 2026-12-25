@@ -934,17 +934,25 @@ struct AppleMusicPlaybackControls: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-                HStack(spacing: 14) {
+                // Bottom action row spread evenly across the full width
+                // (reference screenshot 2026-12-25): plain icons, wide
+                // equal spacing, first/last near the screen edges instead
+                // of a tight cluster of glass circles in the centre.
+                HStack(spacing: 0) {
                     favoriteButton
+                    Spacer(minLength: 0)
                     actionButton(icon: lyricsActive && !queueActive ? "quote.bubble.fill" : "quote.bubble", active: lyricsActive && !queueActive, action: onLyrics)
                         .accessibilityLabel("歌词")
+                    Spacer(minLength: 0)
                     if downloadUnlocked {
                         actionButton(icon: "arrow.down.circle", action: onDownload)
                             .accessibilityLabel("下载歌曲")
+                        Spacer(minLength: 0)
                     }
                     actionButton(icon: "list.bullet", active: queueActive, action: onQueue)
                         .accessibilityLabel("播放队列")
                 }
+                .padding(.horizontal, 12)
                 .frame(maxWidth: 500)
                 .modifier(AppleMusicLayoutTransform(entry: layout.actions))
             }
@@ -965,10 +973,9 @@ struct AppleMusicPlaybackControls: View {
             action()
         } label: {
             Image(systemName: icon)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(active ? accent : primary.opacity(0.78))
-                .frame(width: 52, height: 52)
-                .background { BeansGlass(shape: Circle(), forceLiquid: true) }
+                .font(.system(size: 21, weight: .regular))
+                .foregroundStyle(active ? accent : primary.opacity(0.55))
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -981,11 +988,10 @@ struct AppleMusicPlaybackControls: View {
         } label: {
             FavoriteHeartView(
                 mark: favoriteMark,
-                size: 18,
-                inactiveColor: primary.opacity(0.78)
+                size: 20,
+                inactiveColor: primary.opacity(0.55)
             )
-            .frame(width: 52, height: 52)
-            .background { BeansGlass(shape: Circle(), forceLiquid: true) }
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
