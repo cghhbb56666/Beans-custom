@@ -179,6 +179,36 @@ final class QQMusicAuth: ObservableObject {
         Task { await self.fetchProfile() }
     }
 
+    /// build74：插件登录凭证同步进原生登录态。插件凭证可能是
+    /// Cookie 字典、cookie 串，或 uin+musickey 字段，统一解析；
+    /// 原生没登录或账号不同才导入，不覆盖同账号已有登录态。
+    func importPluginCredentials(_ credentials: [String: String], nickname: String?) {
+        var dict: [String: String] = [:]
+        if let cookie = credentials["cookie"] ?? credentials["cookies"] {
+            for pair in cookie.split(separator: ";") {
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 {
+                    dict[String(parts[0]).trimmingCharacters(in: .whitespaces)] =
+                        String(parts[1]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+        for (key, value) in credentials where !value.isEmpty && key != "cookie" && key != "cookies" {
+            dict[key] = value
+        }
+        if dict["uin"] == nil, let uin = credentials["user_id"] ?? credentials["userid"] ?? credentials["uid"] {
+            dict["uin"] = uin
+        }
+        if dict["musickey"] == nil, let key = credentials["music_key"] ?? credentials["qqmusic_key"] {
+            dict["musickey"] = key
+        }
+        guard Self.loginValidationMessage(dict) == nil else { return }
+        if isLoggedIn, Self.normalizedUIN(Self.accountID(from: dict)) == uin, !loginKey.isEmpty {
+            return
+        }
+        importCookies(dict, nickname: nickname ?? credentials["nickname"])
+    }
+
     /// 返回网页登录 Cookie 缺少哪一部分，便于区分 QQ 登录和微信登录失败原因。
     static func loginValidationMessage(_ dict: [String: String]) -> String? {
         guard hasUsableAccountID(accountID(from: dict)) else {

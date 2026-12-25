@@ -116,6 +116,32 @@ final class QishuiMusicAPI: ObservableObject {
         UserDefaults.standard.set(value, forKey: credentialKey)
     }
 
+    /// build74：插件登录凭证同步进原生登录态（userid+sessionid，
+    /// 或 cookie 串里带 sessionid），不然账号页已登录、汽水漫游
+    /// 还显示登录卡。
+    func importPluginCredentials(_ credentials: [String: String]) {
+        var merged = self.credentials
+        for (key, value) in credentials where !value.isEmpty {
+            merged[key] = value
+        }
+        if merged["sessionid"] == nil || !Self.validSessionID(merged["sessionid"] ?? "") {
+            let cookie = credentials["cookie"] ?? credentials["cookies"] ?? ""
+            let parsed = Self.cookieDictionary(cookie)
+            if let sid = parsed["sessionid"] ?? parsed["sessionid_ss"] {
+                merged["sessionid"] = sid
+            }
+            if merged["cookie"] == nil, !cookie.isEmpty { merged["cookie"] = cookie }
+        }
+        if (merged["userid"] ?? "").isEmpty {
+            merged["userid"] = credentials["user_id"] ?? credentials["uid"]
+                ?? Self.cookieDictionary(credentials["cookie"] ?? "")["uid_tt"] ?? ""
+        }
+        guard !(merged["userid"] ?? "").isEmpty,
+              Self.validSessionID(merged["sessionid"] ?? "") else { return }
+        guard merged != self.credentials else { return }
+        saveCredentials(merged)
+    }
+
     // MARK: - QR login
 
     struct QRCode { let token: String; let scanURL: URL; let expiresAt: Date }

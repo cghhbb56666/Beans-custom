@@ -1,6 +1,7 @@
 import Foundation
 
 final class AuthStore: ObservableObject {
+    static let shared = AuthStore()
     @Published var user: NetEaseUser?
     @Published var isLoggedIn = false
     @Published var playlists: [Playlist] = []

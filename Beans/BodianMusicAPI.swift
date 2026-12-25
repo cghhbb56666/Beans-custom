@@ -128,6 +128,24 @@ final class BodianMusicAPI: ObservableObject {
         freeSignCache = [:]
     }
 
+    /// build74：插件登录凭证同步进原生登录态（userid+token，
+    /// 兼容 uid/access_token 键名），不然波点漫游误报未登录。
+    func importPluginCredentials(_ credentials: [String: String]) {
+        var next: [String: String] = [:]
+        next["userid"] = (credentials["userid"] ?? credentials["user_id"]
+            ?? credentials["uid"] ?? "").filter(\.isNumber)
+        next["token"] = credentials["token"] ?? credentials["access_token"] ?? ""
+        if let nickname = credentials["nickname"], !nickname.isEmpty {
+            next["nickname"] = nickname
+        }
+        if let avatar = credentials["avatar"], !avatar.isEmpty {
+            next["avatar"] = avatar
+        }
+        guard Self.validSession(next) else { return }
+        guard next["userid"] != userID || !isLoggedIn else { return }
+        applyCredentials(next)
+    }
+
     /// Drops a session the server rejected, unless the account changed meanwhile.
     private func expire(_ rejected: [String: String]?) {
         guard let rejected, rejected == credentials, isLoggedIn else { return }

@@ -305,6 +305,62 @@ final class PluginPlatformRegistry: ObservableObject {
         return try? JSONDecoder().decode(PluginAccount.self, from: data)
     }
 
+    /// build74：多平台未登录一起修。插件是登录入口，但首页漫游/
+    /// 每日/聚合大卡走各平台原生登录态，两边不通就会误报未登录。
+    /// 插件登录/恢复时把凭证同步进原生：酷狗/QQ/汽水/波点直接
+    /// 导入，网易云导入 MUSIC_U 后拉账号资料。同步不上的平台
+    /// 点卡时走插件通道兜底（DiscoverView），不报未登录。
+    static func syncNativeLogin(platformID: String,
+                                credentials: [String: String],
+                                nickname: String?) {
+        switch platformID {
+        case "kugou":
+            KugouMusicAuth.shared.importPluginCredentials(credentials)
+        case "qq":
+            QQMusicAuth.shared.importPluginCredentials(credentials, nickname: nickname)
+        case "qishui":
+            QishuiMusicAPI.shared.importPluginCredentials(credentials)
+        case "bodian":
+            BodianMusicAPI.shared.importPluginCredentials(credentials)
+        case "netease":
+            var cookies: [String: String] = [:]
+            if let cookie = credentials["cookie"] ?? credentials["cookies"] {
+                for pair in cookie.split(separator: ";") {
+                    let parts = pair.split(separator: "=", maxSplits: 1)
+                    if parts.count == 2 {
+                        cookies[String(parts[0]).trimmingCharacters(in: .whitespaces)] =
+                            String(parts[1]).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+            }
+            for key in ["MUSIC_U", "__csrf", "MUSIC_A", "MUSIC_SNS"] {
+                if let value = credentials[key], !value.isEmpty { cookies[key] = value }
+            }
+            guard !(cookies["MUSIC_U"] ?? "").isEmpty else { return }
+            NetEaseAPI.shared.importWebCookies(cookies)
+            if !AuthStore.shared.isLoggedIn {
+                Task { @MainActor in try? await AuthStore.shared.finishLogin() }
+            }
+        default:
+            break
+        }
+    }
+
+    /// 点卡前同步单个平台（插件刚登录/恢复还没跑完时兜底）。
+    func syncNativeLogin(platformID: String) {
+        guard let account = account(for: platformID) else { return }
+        Self.syncNativeLogin(platformID: platformID,
+                             credentials: account.credentials,
+                             nickname: account.nickname)
+    }
+
+    /// 首页加载前把所有已登录插件平台同步一遍。
+    func syncAllNativeLogins() {
+        for platform in platforms where platform.pluginID != nil {
+            syncNativeLogin(platformID: platform.id)
+        }
+    }
+
     private func saveAccount(_ account: PluginAccount, for sourceID: String) {
         if let data = try? JSONEncoder().encode(account) {
             UserDefaults.standard.set(data, forKey: accountKey(sourceID))
@@ -333,11 +389,11 @@ final class PluginPlatformRegistry: ObservableObject {
         for platform in platforms where platform.pluginID != nil {
             guard let account = account(for: platform.id),
                   let runtime = runtime(for: platform) else { continue }
-            // build73：酷狗漫游/每日大卡走原生登录态，插件登录后同步过去，
-            // 不然账号页已登录、点漫游却报未登录。
-            if platform.id == "kugou" {
-                KugouMusicAuth.shared.importPluginCredentials(account.credentials)
-            }
+            // build73/74：各平台漫游/每日大卡走原生登录态，插件登录后
+            // 同步过去，不然账号页已登录、点漫游却报未登录。
+            Self.syncNativeLogin(platformID: platform.id,
+                                 credentials: account.credentials,
+                                 nickname: account.nickname)
             if hasAuth(platform, "restoreSession") {
                 _ = try? await runtime.invoke(
                     source: platform.id, capability: "auth@1", member: "restoreSession",
@@ -394,9 +450,8 @@ final class PluginPlatformRegistry: ObservableObject {
         }
         let nickname = value["nickname"]?.string ?? credentials["nickname"] ?? platform.name
         saveAccount(PluginAccount(credentials: credentials, nickname: nickname), for: platform.id)
-        if platform.id == "kugou" {
-            KugouMusicAuth.shared.importPluginCredentials(credentials)
-        }
+        Self.syncNativeLogin(platformID: platform.id,
+                             credentials: credentials, nickname: nickname)
     }
 
     struct QRCode {
