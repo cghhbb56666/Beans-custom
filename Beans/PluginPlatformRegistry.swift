@@ -527,7 +527,29 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 直接用原 id+来源；Apple Music 等受 DRM/无原生取流的用负数 id，
     /// 靠播放器跨平台匹配在其它平台找同一首播（build42/44 已接）。
     /// 插件歌曲原始条目（播放时交回插件 getAudioSource 取流）。
-    nonisolated(unsafe) static var pluginSongItems: [String: (platformID: String, item: JSONValue)] = [:]
+    // build75：此表会被取流后台任务读、首页拉歌时写，此前是无锁
+    // 全局字典并发读写，点歌时正好撞上首页刷新会闪退；且只增不减，
+    // 拉过的插件歌全攒在内存里。改加锁访问 + 限容。
+    private nonisolated(unsafe) static var pluginSongItemsStorage: [String: (platformID: String, item: JSONValue)] = [:]
+    private nonisolated(unsafe) static let pluginSongItemsLock = NSLock()
+
+    nonisolated static func pluginSongItem(forKey key: String) -> (platformID: String, item: JSONValue)? {
+        pluginSongItemsLock.lock()
+        defer { pluginSongItemsLock.unlock() }
+        return pluginSongItemsStorage[key]
+    }
+
+    nonisolated static func storePluginSongItem(_ value: (platformID: String, item: JSONValue), forKey key: String) {
+        pluginSongItemsLock.lock()
+        if pluginSongItemsStorage.count > 6000, pluginSongItemsStorage[key] == nil {
+            // 限容：清掉一半旧条目，当前队列的歌即使被清也能走原生/跨平台兜底。
+            for oldKey in Array(pluginSongItemsStorage.keys.prefix(3000)) {
+                pluginSongItemsStorage.removeValue(forKey: oldKey)
+            }
+        }
+        pluginSongItemsStorage[key] = value
+        pluginSongItemsLock.unlock()
+    }
 
     static func pluginSong(_ item: JSONValue, platformID: String) -> Song? {
         guard let title = item["title"]?.string, !title.isEmpty else { return nil }
@@ -569,7 +591,7 @@ final class PluginPlatformRegistry: ObservableObject {
             bilibiliID: platformID == "bilibili" ? rawID : nil,
             bodianID: platformID == "bodian" ? rawID : nil
         )
-        pluginSongItems[song.identityKey] = (platformID, item)
+        storePluginSongItem((platformID, item), forKey: song.identityKey)
         return song
     }
 
@@ -580,7 +602,7 @@ final class PluginPlatformRegistry: ObservableObject {
         // 也不正常（2026-12-21 用户反馈）。直接返回 nil，让
         // 播放器跨平台匹配同名整首歌播（build42/44 的路子，
         // build48 插件优先取流把它盖掉了）。
-        if Self.pluginSongItems[song.identityKey]?.platformID == "applemusic" {
+        if Self.pluginSongItem(forKey: song.identityKey)?.platformID == "applemusic" {
             return nil
         }
         // build70：取流前先等插件运行时启动+登录态恢复完成。此前刚打开
@@ -588,7 +610,7 @@ final class PluginPlatformRegistry: ObservableObject {
         // 登录态，按匿名取流，VIP 歌整批播不了还误报登录过期——
         // 账号页明明是登录状态。
         await ensureReady()
-        guard let entry = Self.pluginSongItems[song.identityKey],
+        guard let entry = Self.pluginSongItem(forKey: song.identityKey),
               let platform = platform(id: entry.platformID), platform.enabled,
               registration(for: platform)?.has("playback.audio@1", "getAudioSource") == true,
               let runtime = runtime(for: platform)

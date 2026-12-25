@@ -1294,7 +1294,24 @@ struct CoverImage: View {
 /// 封面图片共享缓存：内存缓存负责当前页面快速显示，URLCache 负责跨页面和重启后的磁盘缓存。
 /// 预加载器与 CoverImage 使用同一个 URLSession，避免启动时预加载的图片无法被页面复用。
 final class BeansCoverImageStore {
-    static let memoryCache = NSCache<NSURL, UIImage>()
+    // build75：内存缓存此前不限容，首页一排大卡+栏目封面全解码
+    // 攒在内存里，点歌取流时内存冲高会被系统杀掉（看着像闪退），
+    // 滑动也卡。限 120 张 / 约 48MB，按像素计 cost。
+    static let memoryCache: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 120
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+
+    static func cacheCost(of image: UIImage) -> Int {
+        let pixels = Int(image.size.width * image.scale) * Int(image.size.height * image.scale)
+        return max(pixels * 4, 1)
+    }
+
+    static func storeInMemory(_ image: UIImage, forKey key: NSURL) {
+        memoryCache.setObject(image, forKey: key, cost: cacheCost(of: image))
+    }
     private static let diskCacheLimit = 300 * 1024 * 1024
     private static let diskQueue = DispatchQueue(label: "com.beans.music.cover-image-cache", qos: .utility)
     private static let diskCacheDirectory: URL = {
@@ -1306,6 +1323,12 @@ final class BeansCoverImageStore {
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.requestCachePolicy = .returnCacheDataElseLoad
+        // build75：封面请求别无限等、别一窝蜂抢带宽，正在看的
+        // 卡片优先；慢图 15 秒放弃露出渐变底，不拖整排卡片。
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
+        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.waitsForConnectivity = false
         configuration.urlCache = URLCache(
             memoryCapacity: 50 * 1024 * 1024,
             diskCapacity: 200 * 1024 * 1024,
@@ -1328,7 +1351,7 @@ final class BeansCoverImageStore {
         let fileURL = diskFileURL(for: url)
         if let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
            let image = UIImage(data: data) {
-            memoryCache.setObject(image, forKey: url as NSURL)
+            storeInMemory(image, forKey: url as NSURL)
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
             return image
         }
@@ -1337,7 +1360,7 @@ final class BeansCoverImageStore {
         guard let response = session.configuration.urlCache?.cachedResponse(for: request),
               let image = UIImage(data: response.data) else { return nil }
         persist(data: response.data, for: url)
-        memoryCache.setObject(image, forKey: url as NSURL)
+        storeInMemory(image, forKey: url as NSURL)
         return image
     }
 
@@ -1393,7 +1416,7 @@ final class BeansCoverImageStore {
             let image: UIImage?
             if let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
                let cachedImage = decodedImage(data: data, maxPixelSize: maxPixelSize) {
-                memoryCache.setObject(cachedImage, forKey: key)
+                storeInMemory(cachedImage, forKey: key)
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
                 image = cachedImage
             } else {
@@ -1401,7 +1424,7 @@ final class BeansCoverImageStore {
                 request.cachePolicy = .returnCacheDataElseLoad
                 if let response = session.configuration.urlCache?.cachedResponse(for: request),
                    let cachedImage = decodedImage(data: response.data, maxPixelSize: maxPixelSize) {
-                    memoryCache.setObject(cachedImage, forKey: key)
+                    storeInMemory(cachedImage, forKey: key)
                     persist(data: response.data, for: url)
                     image = cachedImage
                 } else {
@@ -1434,7 +1457,7 @@ final class BeansCoverImageStore {
         let uniqueURLs = Array(urls)
         guard !uniqueURLs.isEmpty else { return }
 
-        let batchSize = 6
+        let batchSize = 3
         for start in stride(from: 0, to: uniqueURLs.count, by: batchSize) {
             if Task.isCancelled { return }
             let end = min(start + batchSize, uniqueURLs.count)
@@ -1572,9 +1595,18 @@ private final class BeansCoverImageLoader: ObservableObject {
                     let (data, response) = try await BeansCoverImageStore.session.data(for: request)
                     guard !Task.isCancelled, let self, self.loadedURL == url else { return }
                     guard let http = response as? HTTPURLResponse,
-                          200..<300 ~= http.statusCode,
-                          let image = BeansCoverImageStore.decodedImage(data: data, maxPixelSize: maxPixelSize) else {
+                          200..<300 ~= http.statusCode, !data.isEmpty else {
                         self.didFail = true
+                        return
+                    }
+                    // build75：解码挪到后台。此前 loader 是 MainActor，
+                    // 每张封面都在主线程解码，横滑一排大卡时逐张解码
+                    // 正好卡在滑动帧上（用户反馈卡片滑动+图片都卡）。
+                    let image = await Task.detached(priority: .userInitiated) {
+                        BeansCoverImageStore.decodedImage(data: data, maxPixelSize: maxPixelSize)
+                    }.value
+                    guard !Task.isCancelled, self.loadedURL == url, let image else {
+                        if image == nil { self.didFail = true }
                         return
                     }
                     BeansCoverImageStore.session.configuration.urlCache?.storeCachedResponse(
@@ -1582,7 +1614,7 @@ private final class BeansCoverImageLoader: ObservableObject {
                         for: request
                     )
                     BeansCoverImageStore.persist(data: data, for: url)
-                    BeansCoverImageStore.memoryCache.setObject(image, forKey: BeansCoverImageStore.cacheKey(url, maxPixelSize: maxPixelSize))
+                    BeansCoverImageStore.storeInMemory(image, forKey: BeansCoverImageStore.cacheKey(url, maxPixelSize: maxPixelSize))
                     self.image = image
                     self.task = nil
                 } catch {

@@ -1035,6 +1035,22 @@ final class PlayerManager: NSObject, ObservableObject {
             return
         }
         loadTask = Task {
+            // build75：Apple Music 等负 id 歌本平台没有可直放的流，
+            // 此前先串行走网易云匹配取流、失败再整轮跨平台搜，
+            // 两轮叠加经常超过看门狗、用户看到的就是播不了。
+            // 现在点开直接全平台并行匹配（网易云也在内），
+            // 候选队列逐个试，最高音质优先不降音质。
+            if song.id < 0, song.source != .bilibili, song.source != .webdav {
+                let started = await MainActor.run { () -> Bool in
+                    guard generation == self.loadGeneration,
+                          self.currentSong?.identityKey == song.identityKey,
+                          self.crossPlatformFallbackPendingCandidates.isEmpty,
+                          self.crossPlatformFallbackInFlightSongKey == nil else { return false }
+                    return self.attemptCrossPlatformFallbackIfNeeded(
+                        for: song, reason: "插件平台歌曲跨平台匹配")
+                }
+                if started { return }
+            }
             var urlString: String?
             var bilibiliURLs: [URL] = []
             var bilibiliErrorMessage: String?
@@ -1058,7 +1074,7 @@ final class PlayerManager: NSObject, ObservableObject {
                 qqOfficialBR = nil
                 attemptedQQOfficialBRs = []
                 guard generation == self.loadGeneration else { return }
-                if PluginPlatformRegistry.pluginSongItems[song.identityKey] != nil,
+                if PluginPlatformRegistry.pluginSongItem(forKey: song.identityKey) != nil,
                    let pluginURL = await PluginPlatformRegistry.shared.pluginPlaybackURL(for: song) {
                     // build48 全插件：插件歌曲先走插件 getAudioSource 取流。
                     urlString = pluginURL.absoluteString
@@ -2355,7 +2371,9 @@ final class PlayerManager: NSObject, ObservableObject {
 
         if crossPlatformFallbackOriginKey == nil {
             crossPlatformFallbackOriginKey = song.identityKey
-            crossPlatformFallbackTriedSources = [song.source.rawValue]
+            // build75：负 id（Apple 等）source 是占位的 .netease，
+            // 不能把网易云标成已试，否则最可靠的候选平台被排除。
+            crossPlatformFallbackTriedSources = song.id < 0 ? [] : [song.source.rawValue]
         } else {
             crossPlatformFallbackTriedSources.insert(song.source.rawValue)
         }
@@ -2363,9 +2381,13 @@ final class PlayerManager: NSObject, ObservableObject {
         // build57：按音质能力排优先级（QQ/网易云/酷狗有母带线在前），
         // 并行查找而不是逐个平台串行等，播不了换平台更快；取流仍走
         // 完整播放链的最高音质，不降音质。
-        let priority: [SongSource] = [.qq, .netease, .kugou, .qishui, .bodian, .kuwo, .migu, .bilibili]
+        // build75：网易云排第一。QQ 候选此前排最前，QQ 取流失败
+        // 要等一整轮才换候选（用户截图正是切 QQ 后卡住）；网易云
+        // 官方+jymaster 母带线不降音质且取流最稳，先播它，
+        // QQ/酷狗等仍在候选队列里兜底。
+        let priority: [SongSource] = [.netease, .qq, .kugou, .qishui, .bodian, .kuwo, .migu, .bilibili]
         let sources = priority.filter {
-            $0 != song.source
+            ($0 != song.source || song.id < 0)
                 && !crossPlatformFallbackTriedSources.contains($0.rawValue)
         }
         guard !sources.isEmpty else { return false }

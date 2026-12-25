@@ -140,7 +140,7 @@ final class CustomSongCoverStore: ObservableObject {
     }
 
     func resolvedURL(for sourceURL: URL?) -> URL? {
-        guard let sourceURL else { return nil }
+        guard let sourceURL, !entries.isEmpty else { return sourceURL }
         let sourceKey = Self.sourceCoverKey(for: sourceURL)
         guard let entry = entries.values.first(where: { entry in
             guard let storedURL = entry.sourceCoverURL else { return false }
@@ -154,7 +154,7 @@ final class CustomSongCoverStore: ObservableObject {
     }
 
     func isStoredCover(_ url: URL?) -> Bool {
-        guard let url, url.isFileURL else { return false }
+        guard let url, url.isFileURL, !entries.isEmpty else { return false }
         return entries.values.contains { $0.filename == url.lastPathComponent }
     }
 

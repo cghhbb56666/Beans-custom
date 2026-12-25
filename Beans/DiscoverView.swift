@@ -1417,6 +1417,10 @@ struct DiscoverView: View {
     /// 插件卡封面：用它首页栏目里的封面（歌曲封面优先，
     /// 栏目只有歌单时用歌单封面），两张卡取不同图。
     private func pluginCardCover(_ platformID: String, _ index: Int) -> URL? {
+        // build75：此前每次 body 求值都把该平台全部栏目/歌曲的
+        // 封面扫一遍建完整列表，只为取第 index 张；首页刷新频繁，
+        // 横滑时这笔账全压在主线程。只收集到 index+1 张就停，
+        // 取到的图和原来一致。
         var urls: [URL] = []
         var seen = Set<String>()
         for shelf in homeShelves where shelf.platformID == platformID {
@@ -1435,6 +1439,7 @@ struct DiscoverView: View {
             }
             for url in shelfURLs where seen.insert(url.absoluteString).inserted {
                 urls.append(url)
+                if urls.count > index { return urls[index] }
             }
         }
         guard !urls.isEmpty else { return nil }

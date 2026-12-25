@@ -46,8 +46,12 @@ final class CoverImagePrefetcher {
     }
 
     private func schedule(_ urls: Set<URL>) {
-        let pending = urls.subtracting(scheduledURLs)
+        // build75：启动预加载此前把所有缓存歌单/历史的封面全排上
+        // 下载，和正在看的首页卡片抢带宽，图片反而加载慢。
+        // 每批最多预拉 120 张，够首屏和接下来几首用。
+        let pending = Set(urls.subtracting(scheduledURLs).prefix(120))
         guard !pending.isEmpty else { return }
+        if scheduledURLs.count > 2000 { scheduledURLs.removeAll() }
         scheduledURLs.formUnion(pending)
         Task.detached(priority: .utility) {
             await BeansCoverImageStore.prefetch(urls: pending)
