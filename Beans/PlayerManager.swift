@@ -82,6 +82,11 @@ final class PlayerManager: NSObject, ObservableObject {
     /// 切歌代次：防止旧歌的 URL 解析任务覆盖新歌（快速切歌时）
     private var loadGeneration = 0
     private var webDAVLoadTask: Task<Void, Never>?
+    /// build66：当前歌曲的取流解析任务。切歌时必须取消旧任务，
+    /// 否则旧歌的插件/官方/第三方请求还在后台跑（插件运行时是
+    /// 串行队列），新歌的取流排在它们后面，表现为切歌卡住、
+    /// 点播放/下一首半天没反应。
+    private var loadTask: Task<Void, Never>?
     private var webDAVAudioLease: WebDAVAudioLease?
     let clock = PlaybackClock()
     var progress: Double = 0 {
@@ -430,6 +435,7 @@ final class PlayerManager: NSObject, ObservableObject {
     }
 
     deinit {
+        loadTask?.cancel()
         webDAVLoadTask?.cancel()
         flushListeningDuration()
         interruptionResumeWorkItem?.cancel()
@@ -543,6 +549,9 @@ final class PlayerManager: NSObject, ObservableObject {
         guard ensurePlaybackAllowed() else { return }
         guard let player else {
             guard currentSong != nil else { return }
+            // build66：正在取流加载时点播放不要重启整条解析链，
+            // 旧逻辑每次点都从头再解析一遍，越点越卡、永远开不了播。
+            if isBuffering { return }
             loadCurrent(resumeAt: progress)
             return
         }
@@ -828,6 +837,8 @@ final class PlayerManager: NSObject, ObservableObject {
     func pauseForBilibiliVideo() {
         guard isPlaying || isBuffering else { return }
         loadGeneration += 1
+        loadTask?.cancel()
+        loadTask = nil
         webDAVLoadTask?.cancel()
         webDAVLoadTask = nil
         isBuffering = false
@@ -916,6 +927,10 @@ final class PlayerManager: NSObject, ObservableObject {
     ) {
         guard ensurePlaybackAllowed() else { return }
         guard let song = currentSong else { return }
+        // build66：先取消上一首的取流任务再开新解析，旧请求不再
+        // 占用插件串行队列和网络，切到哪首就只解析哪首。
+        loadTask?.cancel()
+        loadTask = nil
         webDAVLoadTask?.cancel()
         webDAVLoadTask = nil
         audioRecoveryWorkItem?.cancel()
@@ -987,7 +1002,7 @@ final class PlayerManager: NSObject, ObservableObject {
             }
             return
         }
-        Task {
+        loadTask = Task {
             var urlString: String?
             var bilibiliURLs: [URL] = []
             var bilibiliErrorMessage: String?
@@ -1001,6 +1016,7 @@ final class PlayerManager: NSObject, ObservableObject {
             let quality = (forceKugouStandard && song.source == .kugou) ? .standard : NetworkAudioQuality.officialPreferred
             let thirdPartyQuality = NetworkAudioQuality.thirdPartyPreferred
             for attempt in 0..<3 {
+                let attemptStartedAt = Date()
                 if attempt > 0 {
                     try? await Task.sleep(nanoseconds: 800_000_000)
                     if Task.isCancelled { return }
@@ -1187,6 +1203,7 @@ final class PlayerManager: NSObject, ObservableObject {
                         strict: strictUnlock
                     )
                 }
+                if Task.isCancelled { return }
                 if urlString == nil, resolvedThirdParty == nil,
                    song.source != .netease, song.source != .bilibili,
                    song.source != .webdav,
@@ -1211,6 +1228,12 @@ final class PlayerManager: NSObject, ObservableObject {
                     )
                 }
                 if urlString != nil || resolvedThirdParty != nil { break }
+                if Task.isCancelled { return }
+                // build66：一整轮取流已经等了很久还没拿到地址，
+                // 说明各条线都在超时，再原样重复两遍只会卡几分钟。
+                // 快速失败（多半是瞬时网络问题）才重试，慢失败
+                // 直接走失败收尾自动切下一首，不降音质。
+                if Date().timeIntervalSince(attemptStartedAt) > 12 { break }
             }
             if let resolved = resolvedThirdParty {
                 let notice = self.thirdPartyVIPNotice(for: song, sourceTitle: resolved.sourceTitle)
@@ -1302,6 +1325,7 @@ final class PlayerManager: NSObject, ObservableObject {
         enableUnblock: Bool,
         strict: Bool = false
     ) async -> (String?, UnblockService.Resolved?) {
+        if Task.isCancelled { return (nil, nil) }
         // Apple Music 等插件平台的歌 id 是负数占位（DRM 不能直放）：
         // 先在网易云按歌名+歌手+时长匹配同一首，再走官方最高音质播。
         // 此前只靠第三方音源兜底，没启用音源时必然播放失败
@@ -1391,6 +1415,7 @@ final class PlayerManager: NSObject, ObservableObject {
         strict: Bool = false,
         excludedHosts: Set<String> = []
     ) async -> (String?, UnblockService.Resolved?) {
+        if Task.isCancelled { return (nil, nil) }
         guard enableUnblock else {
             return (nil, nil)
         }
@@ -1415,6 +1440,7 @@ final class PlayerManager: NSObject, ObservableObject {
         thirdPartyQuality: ThirdPartyAudioQuality = .current,
         enableUnblock: Bool
     ) async -> UnblockService.Resolved? {
+        if Task.isCancelled { return nil }
         guard enableUnblock else { return nil }
         let kugouID = song.kugouHash ?? song.kugouAlbumAudioId ?? ""
         if !kugouID.isEmpty {
@@ -1467,6 +1493,7 @@ final class PlayerManager: NSObject, ObservableObject {
     /// 匹配不到（用户反馈 applemusic 还是播放不了）；现在歌名
     /// 规范化相等 + 歌手对上即可，时长只作排序参考。
     private func matchNetEaseSongs(name: String, artists: String, durationMS: Int, strict: Bool = false) async -> [Song] {
+        if Task.isCancelled { return [] }
         func normalized(_ text: String) -> String {
             var t = text.lowercased()
             for suffix in ["（", "(", "[", "【"] {
@@ -2377,6 +2404,7 @@ final class PlayerManager: NSObject, ObservableObject {
         strict: Bool,
         excludedHosts: Set<String> = []
     ) async -> UnblockService.Resolved? {
+        if Task.isCancelled { return nil }
         switch song.source {
         case .netease:
             return await UnblockService.resolve(
@@ -2456,6 +2484,8 @@ final class PlayerManager: NSObject, ObservableObject {
         guard defaults.bool(forKey: BeansBackendSettings.blockedKey) else { return }
         clearAudioRecoveryIntent()
         loadGeneration += 1
+        loadTask?.cancel()
+        loadTask = nil
         webDAVLoadTask?.cancel()
         webDAVLoadTask = nil
         playbackConfirmationWorkItem?.cancel()
