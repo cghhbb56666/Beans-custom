@@ -15,16 +15,25 @@ enum PublicMasterLines {
     // MARK: - QQ 公开线
 
     static func qqMasterURL(songmid: String, numericID: Int) async -> String? {
-        // vkeys 的 id 接受 songmid，也接受数字 id；两个都试，mid 优先。
+        // vkeys 的 id 接受 songmid，也接受数字 id。build68：两个 id
+        // 并行试、先到先得（此前串行，每个超时 9 秒，切歌能等
+        // 十几秒）；单请求超时降到 5 秒。
         var ids = [songmid]
         if numericID > 0 { ids.append(String(numericID)) }
-        for id in ids {
-            if let url = await qqPublicLink(id: id, quality: 14) {
-                BeansLogger.shared.log("QQ 公开线命中母带档(14)：id=\(id)", level: .info)
-                return url
+        return await withTaskGroup(of: String?.self) { group in
+            for id in ids {
+                group.addTask {
+                    guard let url = await qqPublicLink(id: id, quality: 14) else { return nil }
+                    BeansLogger.shared.log("QQ 公开线命中母带档(14)：id=\(id)", level: .info)
+                    return url
+                }
             }
+            var found: String?
+            for await value in group {
+                if let value { found = value; group.cancelAll(); break }
+            }
+            return found
         }
-        return nil
     }
 
     private static func qqPublicLink(id: String, quality: Int) async -> String? {
@@ -34,7 +43,7 @@ enum PublicMasterLines {
             URLQueryItem(name: "quality", value: String(quality)),
         ]
         guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 9)
+        var request = URLRequest(url: url, timeoutInterval: 5)
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         guard let (data, _) = try? await URLSession.shared.data(for: request),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

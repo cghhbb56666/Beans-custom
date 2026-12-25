@@ -51,6 +51,11 @@ final class PluginPlatformRegistry: ObservableObject {
     /// getHomeFeed 现拉（2026-12-22 用户反馈每日好卡、Coda
     /// 一点就开）。首页全量拉栏目时顺带按平台填好。
     private var homeShelvesCache: [String: (fetchedAt: Date, shelves: [PluginHomeShelf])] = [:]
+    /// build68：插件取流地址缓存（6 分钟）+ 在途合并。切歌卡的主因
+    /// 是每切一首都现调插件 getAudioSource（慢时十几秒）；当前歌
+    /// 开播后预取下一首地址进缓存，切过去直接命中、不用等。
+    private var playbackURLCache: [String: (url: URL, at: Date)] = [:]
+    private var playbackURLInFlight: [String: Task<URL?, Never>] = [:]
     private var manifests: [String: PluginManifest] = [:]
     private var loginMarkers: [String: BeansPluginLoginMarker] = [:]
 
@@ -526,18 +531,41 @@ final class PluginPlatformRegistry: ObservableObject {
         let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
                      "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
         let level = order.first { declared.contains($0) } ?? "master"
-        guard let value = try? await runtime.invoke(
-            source: platform.id, capability: "playback.audio@1",
-            member: "getAudioSource", [entry.item, .string(level)],
-            timeout: 20)
-        else { return nil }
-        let text = value["url"]?.string ?? value["address"]?.string
-            ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string
-            ?? value.string
-        guard let text, let url = URL(string: text),
-              url.scheme?.hasPrefix("http") == true else { return nil }
-        BeansLogger.shared.log("插件取流：\(platform.id) \(level) \(song.name)", level: .info)
+        let cacheKey = song.identityKey
+        if let cached = playbackURLCache[cacheKey],
+           Date().timeIntervalSince(cached.at) < 360 {
+            return cached.url
+        }
+        if let inFlight = playbackURLInFlight[cacheKey] {
+            return await inFlight.value
+        }
+        let task = Task<URL?, Never> { [weak self] in
+            guard let value = try? await runtime.invoke(
+                source: platform.id, capability: "playback.audio@1",
+                member: "getAudioSource", [entry.item, .string(level)],
+                timeout: 20)
+            else { return nil }
+            let text = value["url"]?.string ?? value["address"]?.string
+                ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string
+                ?? value.string
+            guard let text, let url = URL(string: text),
+                  url.scheme?.hasPrefix("http") == true else { return nil }
+            BeansLogger.shared.log("插件取流：\(platform.id) \(level) \(song.name)", level: .info)
+            await MainActor.run {
+                self?.playbackURLCache[cacheKey] = (url, Date())
+            }
+            return url
+        }
+        playbackURLInFlight[cacheKey] = task
+        let url = await task.value
+        playbackURLInFlight.removeValue(forKey: cacheKey)
         return url
+    }
+
+    /// build68：播放失败时清掉该歌缓存地址，下次重取新地址，
+    /// 不拿过期/失效地址反复重试。
+    func invalidatePlaybackURLCache(for song: Song) {
+        playbackURLCache.removeValue(forKey: song.identityKey)
     }
 
     /// 插件平台推荐歌曲（recommendations@1，如 Apple Music 首页卡）。

@@ -578,20 +578,6 @@ struct PlayerView: View {
         player.isPlaying && !showPlayerSettings && !layoutMode
     }
 
-    /// 播放器封面页上划打开评论，覆盖内部封面和控件的手势区域。
-    private var commentSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 24)
-            .onEnded { value in
-                guard !showLyrics,
-                      !layoutMode,
-                      value.translation.height < -54,
-                      abs(value.translation.height) > abs(value.translation.width),
-                      song != nil else { return }
-                BeansHaptics.medium()
-                showComments = true
-            }
-    }
-
     private func openPlayerSettings() {
         withAnimation(.spring(response: 0.42, dampingFraction: 0.86, blendDuration: 0.08)) {
             showPlayerSettings = true
@@ -822,7 +808,6 @@ struct PlayerView: View {
                         }
                     }
                     .contentShape(Rectangle())
-                    .simultaneousGesture(commentSwipeGesture, including: .all)
                 }
             } else {
                 GeometryReader { geo in
@@ -1681,19 +1666,6 @@ struct PlayerView: View {
         .padding(.top, 6)
         .padding(.bottom, max(10, bottomInset + 2))
         .frame(maxWidth: .infinity)
-        .simultaneousGesture(
-            layoutRenderingStyle == .vinyl || layoutRenderingStyle == .record
-                ? AnyGesture(
-                    DragGesture(minimumDistance: 24)
-                        .onEnded { value in
-                            guard value.translation.height < -54,
-                                  abs(value.translation.height) > abs(value.translation.width) else { return }
-                            BeansHaptics.medium()
-                            showComments = true
-                        }
-                )
-                : nil
-        )
     }
 
     private func iPadLandscapeAppleMusicControlDeck(bottomInset: CGFloat) -> some View {
@@ -2122,15 +2094,6 @@ struct PlayerView: View {
         }
         .padding(.bottom, deckInset + geo.safeAreaInsets.bottom)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
-                .onEnded { value in
-                    guard value.translation.height < -54,
-                          abs(value.translation.height) > abs(value.translation.width) else { return }
-                    BeansHaptics.medium()
-                    showComments = true
-                }
-        )
     }
 
     private var vinylCompactHeader: some View {
@@ -2850,9 +2813,6 @@ struct PlayerView: View {
                             toggleLocalFavorite(song)
                         }
                     }
-                    controlPanelAction(icon: "text.bubble", title: "评论") {
-                        showComments = true
-                    }
                     if downloadFeatureUnlocked {
                         controlPanelAction(icon: "arrow.down.circle", title: "下载") {
                             showDownloadPicker = true
@@ -3280,9 +3240,6 @@ struct PlayerView: View {
                         appliesTransform: !appliesPortraitLayout
                     ))
             }
-            if layoutRenderingStyle == .classic {
-                commentSwipeSurface
-            }
         }
         .padding(.horizontal, playerButtonStyle == .appleMusic ? 24 : 32)
         .padding(.top, 10)
@@ -3409,25 +3366,6 @@ struct PlayerView: View {
 
     private var vinylProgress: some View {
         VinylScrubber()
-    }
-
-    /// 经典样式保留上划评论手势，但不绘制任何底部指示线。
-    private var commentSwipeSurface: some View {
-        Color.clear
-            .frame(maxWidth: .infinity)
-            .frame(height: 18)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 25)
-                    .onEnded { value in
-                        guard !layoutMode,
-                              value.translation.height < -50,
-                              abs(value.translation.height) > abs(value.translation.width),
-                              song != nil else { return }
-                        BeansHaptics.medium()
-                        showComments = true
-                    }
-            )
     }
 
     private var subtitle: String {

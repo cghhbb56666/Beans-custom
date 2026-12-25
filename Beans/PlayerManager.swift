@@ -223,6 +223,7 @@ final class PlayerManager: NSObject, ObservableObject {
     private var playbackLoadWatchdogWorkItem: DispatchWorkItem?
     /// 提前解析下一首第三方地址，切歌时直接命中 UnblockService 的短缓存。
     private var thirdPartyPrefetchTask: Task<Void, Never>?
+    private var pluginPrefetchTask: Task<Void, Never>?
     private static let nowPlayingArtworkCache = NSCache<NSURL, UIImage>()
 
     private let historyKey = "beans.history"
@@ -1112,17 +1113,31 @@ final class PlayerManager: NSObject, ObservableObject {
                 } else if song.source == .qq, let mid = song.qqMid {
                     // build34：官方登录态 vkey 与 QQ 公开线(RS01 母带档)并行探测。
                     // 官方 RS01 优先；官方只拿到低档时用公开线母带，不降音质。
-                    async let officialTask = QQMusicAPI.shared.songURLResult(
-                        songmid: mid,
-                        mediaMid: song.qqMediaMid,
-                        quality: quality
-                    )
-                    async let publicTask = PublicMasterLines.qqMasterURL(
-                        songmid: mid,
-                        numericID: song.id
-                    )
-                    let officialResult = try? await officialTask
-                    let publicMaster = await publicTask
+                    let officialTask = Task {
+                        try? await QQMusicAPI.shared.songURLResult(
+                            songmid: mid,
+                            mediaMid: song.qqMediaMid,
+                            quality: quality
+                        )
+                    }
+                    let publicTask = Task {
+                        await PublicMasterLines.qqMasterURL(
+                            songmid: mid,
+                            numericID: song.id
+                        )
+                    }
+                    let officialResult = await officialTask.value
+                    // build68：官方已拿到 RS01 母带就直接播，不再等
+                    // 公开线回来（此前每切一首 QQ 都要等两条线里慢的
+                    // 那条，公开线超时能拖十几秒）。官方没到母带才等
+                    // 公开线兜母带，不降音质。
+                    let publicMaster: String?
+                    if officialResult?.br == "RS01" {
+                        publicTask.cancel()
+                        publicMaster = nil
+                    } else {
+                        publicMaster = await publicTask.value
+                    }
                     if officialResult?.br == "RS01" || publicMaster == nil {
                         urlString = officialResult?.url
                         qqOfficialBR = officialResult?.br
@@ -1320,6 +1335,18 @@ final class PlayerManager: NSObject, ObservableObject {
         let upcoming = Array(upcomingQueue.prefix(2).map(\.song))
         guard !upcoming.isEmpty else { return }
         Task { @MainActor in CoverImagePrefetcher.shared.prefetch(songs: upcoming) }
+        // build68：预取接下来两首的插件播放地址进缓存，切歌直接
+        // 命中不用现等 getAudioSource。不随 loadCurrent 取消——
+        // 切到下一首后给再下一首的预取继续跑；新一轮预取替换旧轮，
+        // 同一首歌在途合并不会重复调插件。
+        pluginPrefetchTask?.cancel()
+        pluginPrefetchTask = Task { [weak self] in
+            for nextSong in upcoming {
+                if Task.isCancelled { return }
+                guard self != nil else { return }
+                _ = await PluginPlatformRegistry.shared.pluginPlaybackURL(for: nextSong)
+            }
+        }
         guard externalSourcesEnabled else { return }
 
         thirdPartyPrefetchTask?.cancel()
@@ -1415,7 +1442,24 @@ final class PlayerManager: NSObject, ObservableObject {
                 break
             }
         }
-        if hitTier != .master, let parserMaster = await parserTask.value {
+        // build68：官方已拿到可用档时，jymaster 解析线最多再等
+        // 3 秒；解析线慢/挂掉不再把切歌拖到它超时。母带优先不变，
+        // 3 秒内回来的解析线母带照样顶掉官方低档。
+        let parserMaster: String? = hitTier == .master ? nil : await withTaskGroup(of: String?.self) { group in
+            group.addTask { await parserTask.value }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                return nil
+            }
+            var found: String?
+            for await value in group {
+                found = value
+                group.cancelAll()
+                break
+            }
+            return found
+        }
+        if hitTier != .master, let parserMaster {
             BeansLogger.shared.log("网易用解析线 jymaster（官方档=\(hitTier?.rawValue ?? "无")）", level: .info)
             urlString = parserMaster
         } else {
@@ -2171,6 +2215,11 @@ final class PlayerManager: NSObject, ObservableObject {
         message: String? = nil,
         allowCrossPlatformFallback: Bool = true
     ) {
+        if let song {
+            Task { @MainActor in
+                PluginPlatformRegistry.shared.invalidatePlaybackURLCache(for: song)
+            }
+        }
         guard let failedSong = song,
               currentSong?.identityKey == failedSong.identityKey,
               finalizedFailureSongKey != failedSong.identityKey else {

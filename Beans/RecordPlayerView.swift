@@ -383,7 +383,6 @@ struct RecordPlayerView: View {
                 metadataButton(title: "音质：\(BeansAudioQuality(rawValue: playbackQualityRaw)?.displayName ?? BeansAudioQuality.hires.displayName)", icon: "waveform") {
                     showQualityPicker = true
                 }
-                metadataButton(title: "评论", icon: "text.bubble", action: onComments)
             }
         }
         .frame(maxWidth: 400)

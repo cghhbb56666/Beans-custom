@@ -938,8 +938,6 @@ struct AppleMusicPlaybackControls: View {
                     favoriteButton
                     actionButton(icon: lyricsActive && !queueActive ? "quote.bubble.fill" : "quote.bubble", active: lyricsActive && !queueActive, action: onLyrics)
                         .accessibilityLabel("歌词")
-                    actionButton(icon: "text.bubble", action: onComments)
-                        .accessibilityLabel("评论")
                     if downloadUnlocked {
                         actionButton(icon: "arrow.down.circle", action: onDownload)
                             .accessibilityLabel("下载歌曲")
