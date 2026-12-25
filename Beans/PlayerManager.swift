@@ -1394,19 +1394,42 @@ final class PlayerManager: NSObject, ObservableObject {
                 durationMS: Int(song.duration * 1000),
                 strict: strict
             )
-            for matched in candidates.prefix(4) {
+            // build71：候选并行取流、先成功先播。此前逐个串行试，
+            // 每首都要等官方逐档+解析线+音源，整条链经常超过
+            // 20 秒取流看门狗被取消，Apple 歌就播不出来。每首
+            // 候选内部仍是最高档优先，不降音质。
+            let matchedCandidates = Array(candidates.prefix(4))
+            for matched in matchedCandidates {
                 BeansLogger.shared.log(
                     "插件平台歌曲匹配网易云：\(song.name) -> \(matched.name)（\(matched.id)）",
                     level: .info)
-                let result = await neteaseResolve(
-                    song: matched,
-                    quality: quality,
-                    thirdPartyQuality: thirdPartyQuality,
-                    enableUnblock: enableUnblock,
-                    strict: strict
-                )
-                if result.0 != nil || result.1 != nil { return result }
             }
+            let parallelResult: (String?, UnblockService.Resolved?)? =
+                await withTaskGroup(
+                    of: (String?, UnblockService.Resolved?)?.self
+                ) { group in
+                    for matched in matchedCandidates {
+                        group.addTask { [weak self] in
+                            guard let self else { return nil }
+                            let result = await self.neteaseResolve(
+                                song: matched,
+                                quality: quality,
+                                thirdPartyQuality: thirdPartyQuality,
+                                enableUnblock: enableUnblock,
+                                strict: strict
+                            )
+                            return (result.0 != nil || result.1 != nil) ? result : nil
+                        }
+                    }
+                    for await value in group {
+                        if let value {
+                            group.cancelAll()
+                            return value
+                        }
+                    }
+                    return nil
+                }
+            if let parallelResult { return parallelResult }
             BeansLogger.shared.log(
                 "插件平台歌曲网易云候选都取不到流：\(song.name) / \(song.artists) 候选\(candidates.count)首",
                 level: .warn)
@@ -1586,7 +1609,13 @@ final class PlayerManager: NSObject, ObservableObject {
         }
         strippedName = strippedName.trimmingCharacters(in: .whitespacesAndNewlines)
         let searchName = strippedName.isEmpty ? name : strippedName
-        let keyword = ([searchName, artists].filter { !$0.isEmpty }).joined(separator: " ")
+        // build71：只带第一位歌手搜，斜杠双歌手（如陈绮贞 / 卢广仲）
+        // 搜网易云常常整批为空。
+        let firstArtist = artists
+            .components(separatedBy: CharacterSet(charactersIn: "/&、,，;；"))
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let keyword = ([searchName, firstArtist].filter { !$0.isEmpty }).joined(separator: " ")
         if !keyword.isEmpty,
            let found = try? await NetEaseAPI.shared.search(keyword: keyword, limit: 20) {
             results = found
@@ -2333,9 +2362,10 @@ final class PlayerManager: NSObject, ObservableObject {
         }
         Task { [weak self] in
             guard let self else { return }
-            for source in sources {
-                self.crossPlatformFallbackTriedSources.insert(source.rawValue)
-            }
+            // build71：只把真正换过去播的平台记为已试。此前匹配前
+            // 就把全部平台都标成已试，切到 QQ 再播不了时没有平台
+            // 可换、直接判定播放失败（2026-12-25 用户反馈 Apple
+            // Music 播放不了，截图正是切 QQ 后卡住）。
             let found: [(Int, Song)] = await withTaskGroup(of: (Int, Song)?.self) { group in
                 for (index, source) in sources.enumerated() {
                     group.addTask { [weak self] in
@@ -2375,8 +2405,20 @@ final class PlayerManager: NSObject, ObservableObject {
     }
 
     private func matchingSong(_ sourceSong: Song, on source: SongSource) async -> Song? {
-        let keyword = [sourceSong.name, sourceSong.artists]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        // build71：搜索词去掉（Live）这类版本后缀、只带第一位
+        // 歌手，带后缀和斜杠双歌手搜别家常常整批为空。
+        var strippedName = sourceSong.name
+        for suffix in ["（", "(", "[", "【"] {
+            if let range = strippedName.range(of: suffix) {
+                strippedName = String(strippedName[..<range.lowerBound])
+            }
+        }
+        strippedName = strippedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstArtist = sourceSong.artists
+            .components(separatedBy: CharacterSet(charactersIn: "/&、,，;；"))
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let keyword = [strippedName.isEmpty ? sourceSong.name : strippedName, firstArtist]
             .filter { !$0.isEmpty }
             .joined(separator: " ")
         guard !keyword.isEmpty else { return nil }
@@ -2417,11 +2459,17 @@ final class PlayerManager: NSObject, ObservableObject {
                 return nil
             }
             let durationDifference = abs(source.duration - candidate.duration)
-            guard source.duration <= 0 || candidate.duration <= 0 || durationDifference <= 12 else {
-                return nil
-            }
+            // build71：歌名+歌手都对上时放宽时长。Apple Music 的
+            // Live/串场曲时长常和别家差几十秒甚至只有几十秒，
+            // 旧版差 12 秒就整批匹配不到、兜底等于没兜。
+            let artistMatched = !sourceArtists.intersection(candidateArtists).isEmpty
+            let durationOK = source.duration <= 0 || candidate.duration <= 0
+                || durationDifference <= 12
+                || (artistMatched && (source.duration < 60 || durationDifference <= 120))
+            guard durationOK else { return nil }
             let artistScore = sourceArtists.intersection(candidateArtists).count * 60
-            return (candidate, 100 + artistScore - Int(durationDifference.rounded()))
+            let durationPenalty = min(Int(durationDifference.rounded()), 90)
+            return (candidate, 100 + artistScore - durationPenalty)
         }
         .max { $0.1 < $1.1 }?
         .0
