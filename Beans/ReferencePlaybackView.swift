@@ -904,7 +904,7 @@ struct AppleMusicPlaybackControls: View {
                         BeansHaptics.tap()
                         player.togglePlayPause()
                     } label: {
-                        PlayPauseMorphIcon(isPlaying: player.isPlaying, size: 24)
+                        PlayPauseMorphIcon(isPlaying: player.isPlaying, isBuffering: player.isBuffering, size: 24)
                             .frame(width: 66, height: 66)
                             .foregroundStyle(primary)
                             .contentShape(Rectangle())

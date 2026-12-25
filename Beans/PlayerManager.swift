@@ -87,6 +87,13 @@ final class PlayerManager: NSObject, ObservableObject {
     /// 串行队列），新歌的取流排在它们后面，表现为切歌卡住、
     /// 点播放/下一首半天没反应。
     private var loadTask: Task<Void, Never>?
+    /// build67：本次取流开始时间 + 取流看门狗。取流链（插件 20 秒
+    /// 超时 + 官方 + 第三方 + 跨平台匹配）此前没有总时限，一首歌
+    /// 能卡在 0:00 几分钟，点播放又被 build66 的防重启逻辑吞掉，
+    /// 表现为「点播放没反应」。现在取流超过 20 秒还没拿到地址，
+    /// 直接取消并走跨平台同名歌/自动下一首，不降音质、不干等。
+    private var loadStartedAt: Date?
+    private var resolveWatchdogWorkItem: DispatchWorkItem?
     private var webDAVAudioLease: WebDAVAudioLease?
     let clock = PlaybackClock()
     var progress: Double = 0 {
@@ -549,9 +556,21 @@ final class PlayerManager: NSObject, ObservableObject {
         guard ensurePlaybackAllowed() else { return }
         guard let player else {
             guard currentSong != nil else { return }
-            // build66：正在取流加载时点播放不要重启整条解析链，
-            // 旧逻辑每次点都从头再解析一遍，越点越卡、永远开不了播。
-            if isBuffering { return }
+            if isBuffering {
+                // build67：取流中点播放不能再被静默吞掉（用户反馈
+                // build66 点播放没反应）。刚开始加载先给明确反馈；
+                // 已卡超过 8 秒说明这条取流链多半死了，用户再点
+                // 就强制取消重取，不用等看门狗。
+                if let started = loadStartedAt,
+                   Date().timeIntervalSince(started) >= 8 {
+                    Task { @MainActor in ToastCenter.shared.show("重新加载这首歌…", duration: 1.5) }
+                    resetCrossPlatformFallbackState()
+                    loadCurrent(resumeAt: progress)
+                } else {
+                    Task { @MainActor in ToastCenter.shared.show("正在加载这首歌…", duration: 1.5) }
+                }
+                return
+            }
             loadCurrent(resumeAt: progress)
             return
         }
@@ -561,7 +580,10 @@ final class PlayerManager: NSObject, ObservableObject {
             loadCurrent(resumeAt: progress)
             return
         }
-        if player.timeControlStatus == .playing {
+        if player.timeControlStatus == .playing
+            || (player.timeControlStatus == .waitingToPlayAtSpecifiedRate && isPlaying) {
+            // build67：缓冲等待中也要能点暂停，此前 waiting 状态
+            // 点播放只会再 playImmediately，图标和状态都不变。
             clearAudioRecoveryIntent()
             isPlaying = false
             player.pause()
@@ -839,6 +861,8 @@ final class PlayerManager: NSObject, ObservableObject {
         loadGeneration += 1
         loadTask?.cancel()
         loadTask = nil
+        resolveWatchdogWorkItem?.cancel()
+        resolveWatchdogWorkItem = nil
         webDAVLoadTask?.cancel()
         webDAVLoadTask = nil
         isBuffering = false
@@ -978,6 +1002,10 @@ final class PlayerManager: NSObject, ObservableObject {
         isPlaying = false
         isBuffering = true
         loadFailed = false
+        loadStartedAt = Date()
+        if song.source != .webdav {
+            scheduleResolveWatchdog(generation: generation, songKey: song.identityKey)
+        }
         pushHistory(song)
         savePersistedPlaybackState()
         if song.source == .webdav {
@@ -1758,6 +1786,10 @@ final class PlayerManager: NSObject, ObservableObject {
         attemptedQQOfficialBRs: [String] = []
     ) {
         guard ensurePlaybackAllowed(), let loadedSong = currentSong else { return }
+        // 已拿到地址建好播放器，取流看门狗完成使命；后续卡顿由
+        // 播放器自己的 stall/load 看门狗管。
+        resolveWatchdogWorkItem?.cancel()
+        resolveWatchdogWorkItem = nil
         if isThirdParty {
             let quality = thirdPartyQuality ?? NetworkAudioQuality.thirdPartyPreferred
             activeThirdPartyQuality = quality
@@ -2100,10 +2132,44 @@ final class PlayerManager: NSObject, ObservableObject {
         }
     }
 
+    /// build67 取流看门狗：20 秒还没拿到播放地址（player 仍为
+    /// nil 且在缓冲）就判定这条取流链卡死，取消它并走失败收尾
+    /// （跨平台同名歌最高音质 → 自动下一首）。跨平台匹配阶段
+    /// 超时则不再叠一层跨平台，直接跳下一首，避免层层等待。
+    private func scheduleResolveWatchdog(generation: Int, songKey: String) {
+        resolveWatchdogWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.loadGeneration == generation,
+                  self.currentSong?.identityKey == songKey,
+                  self.player == nil,
+                  self.isBuffering,
+                  let song = self.currentSong else { return }
+            BeansLogger.shared.log(
+                "取流超时 20 秒，取消并换源/跳过：\(song.name)｜平台=\(song.source.rawValue)",
+                level: .warn)
+            self.loadTask?.cancel()
+            self.loadTask = nil
+            let inCrossPlatformMatching =
+                self.crossPlatformFallbackInFlightSongKey == songKey
+            if inCrossPlatformMatching {
+                self.crossPlatformFallbackInFlightSongKey = nil
+            }
+            self.finishUnrecoverablePlaybackFailure(
+                song: song,
+                reason: "取流超时",
+                allowCrossPlatformFallback: !inCrossPlatformMatching
+            )
+        }
+        resolveWatchdogWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: workItem)
+    }
+
     private func finishUnrecoverablePlaybackFailure(
         song: Song?,
         reason: String,
-        message: String? = nil
+        message: String? = nil,
+        allowCrossPlatformFallback: Bool = true
     ) {
         guard let failedSong = song,
               currentSong?.identityKey == failedSong.identityKey,
@@ -2115,7 +2181,8 @@ final class PlayerManager: NSObject, ObservableObject {
             stopAudioSessionWatchdog()
             return
         }
-        if attemptCrossPlatformFallbackIfNeeded(for: failedSong, reason: reason) {
+        if allowCrossPlatformFallback,
+           attemptCrossPlatformFallbackIfNeeded(for: failedSong, reason: reason) {
             loadFailed = false
             isBuffering = true
             isPlaying = false
@@ -2126,6 +2193,8 @@ final class PlayerManager: NSObject, ObservableObject {
         loadFailed = true
         isBuffering = false
         isPlaying = false
+        resolveWatchdogWorkItem?.cancel()
+        resolveWatchdogWorkItem = nil
         stopListeningSegment()
         stopAudioSessionWatchdog()
         BeansLogger.shared.log("播放失败收尾：\(failedSong.name)｜平台=\(failedSong.source.rawValue)｜原因=\(reason)｜来源模式=\(PlaybackSourcePreference.current.rawValue)", level: .warn)
@@ -2196,6 +2265,10 @@ final class PlayerManager: NSObject, ObservableObject {
         let resume = progress
         let songKey = song.identityKey
         crossPlatformFallbackInFlightSongKey = songKey
+        // 跨平台匹配本身也可能卡住（各平台搜索串行等），同样
+        // 给 20 秒上限，超时直接跳下一首，不再无限转圈。
+        loadStartedAt = Date()
+        scheduleResolveWatchdog(generation: generation, songKey: songKey)
         Task { @MainActor in
             ToastCenter.shared.show("当前平台无法播放，正在查找其它平台的同一歌曲", duration: 2)
         }

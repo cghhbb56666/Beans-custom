@@ -3549,7 +3549,7 @@ struct PlayerView: View {
                     BeansHaptics.tap()
                     player.togglePlayPause()
                 } label: {
-                    PlayPauseMorphIcon(isPlaying: player.isPlaying, size: 22)
+                    PlayPauseMorphIcon(isPlaying: player.isPlaying, isBuffering: player.isBuffering, size: 22)
                         .foregroundStyle(playerButtonStyle == .appleMusic ? Color.white : Color.black)
                         .frame(width: 46, height: 46)
                         .contentShape(Rectangle())
@@ -3728,7 +3728,7 @@ struct PlayerView: View {
             BeansHaptics.tap()
             player.togglePlayPause()
         } label: {
-            PlayPauseMorphIcon(isPlaying: player.isPlaying, size: 22)
+            PlayPauseMorphIcon(isPlaying: player.isPlaying, isBuffering: player.isBuffering, size: 22)
                 .foregroundStyle(layoutRenderingStyle == .appleMusic ? Color.black : playerButtonText)
                 .frame(width: primaryPlayerButtonSize, height: primaryPlayerButtonSize)
                 .background {

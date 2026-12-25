@@ -738,15 +738,22 @@ struct BeansSymbolReplace: ViewModifier {
 /// 播放/暂停 morph 图标：三角播放态与双竖线暂停态共享一个固定画布，避免按钮尺寸跳动。
 struct PlayPauseMorphIcon: View {
     let isPlaying: Bool
+    /// build67：取流/缓冲中显示转圈，不再显示播放三角让用户
+    /// 以为点播放没反应。
+    var isBuffering: Bool = false
     var size: CGFloat = 22
 
     private var progress: CGFloat { isPlaying ? 1 : 0 }
 
     var body: some View {
         ZStack {
+            if isBuffering {
+                ProgressView()
+                    .controlSize(.large)
+            }
             Image(systemName: "play.fill")
                 .font(.system(size: size, weight: .semibold))
-                .opacity(1 - progress)
+                .opacity(isBuffering ? 0 : 1 - progress)
                 .scaleEffect(1 - progress * 0.18)
                 .offset(x: progress * 5)
             HStack(spacing: max(3, size * 0.18)) {
@@ -755,7 +762,7 @@ struct PlayPauseMorphIcon: View {
                 RoundedRectangle(cornerRadius: max(1.5, size * 0.08), style: .continuous)
                     .frame(width: max(4, size * 0.24), height: size * 0.86)
             }
-            .opacity(progress)
+            .opacity(isBuffering ? 0 : progress)
             .scaleEffect(0.82 + progress * 0.18)
             .offset(x: (1 - progress) * -5)
         }
