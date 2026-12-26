@@ -417,47 +417,69 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 却报未登入就是这么来的）。问到资料就回填账号记录并同步
     /// 原生登录态，不用用户重新登录。
     private func restoreSessions() async {
-        for platform in platforms where platform.pluginID != nil {
-            guard let runtime = runtime(for: platform) else { continue }
-            let saved = account(for: platform.id)
-            if let saved {
-                Self.syncNativeLogin(platformID: platform.id,
-                                     credentials: saved.credentials,
-                                     nickname: saved.nickname)
-                if hasAuth(platform, "restoreSession") {
-                    _ = try? await runtime.invoke(
-                        source: platform.id, capability: "auth@1", member: "restoreSession",
-                        [.object(saved.credentials.mapValues { .string($0) })]
-                    )
-                }
+        // build77：此前各平台串行 restoreSession+getProfile，每个
+        // invoke 默认等 20 秒，ensureReady 又挡在首页栏目和插件
+        // 取流前面——打开软件卡片半天不出来、点歌一直转圈超时
+        // 跳跨平台，就是被这里拖住。现在各平台并行喂登录态
+        // （8 秒封顶），getProfile 回填挪后台不挡取流和首页。
+        let targets = platforms.filter { $0.pluginID != nil }
+        await withTaskGroup(of: Void.self) { group in
+            for platform in targets {
+                group.addTask { await self.restoreSession(platform) }
             }
-            guard hasAuth(platform, "getProfile"),
-                  let value = try? await runtime.invoke(
-                      source: platform.id, capability: "auth@1", member: "getProfile",
-                      [.object((saved?.credentials ?? [:]).mapValues { .string($0) })]
-                  ) else { continue }
-            let nickname = value["nickname"]?.string
-            let profileID = value["userId"]?.string ?? value["userid"]?.string
-                ?? value["uin"]?.string ?? value["id"]?.string
-            guard (nickname?.isEmpty == false) || (profileID?.isEmpty == false)
-            else { continue }
-            var credentials = saved?.credentials ?? [:]
-            if let profileID, !profileID.isEmpty, profileID != "0" {
-                if (credentials["userid"] ?? "").isEmpty { credentials["userid"] = profileID }
-                if (credentials["uin"] ?? "").isEmpty { credentials["uin"] = profileID }
-            }
-            let nextNickname = (nickname?.isEmpty == false ? nickname : nil)
-                ?? saved?.nickname ?? platform.name
-            if saved == nil || credentials != saved?.credentials
-                || nextNickname != saved?.nickname {
-                saveAccount(PluginAccount(credentials: credentials,
-                                          nickname: nextNickname),
-                            for: platform.id)
-            }
-            Self.syncNativeLogin(platformID: platform.id,
-                                 credentials: credentials,
-                                 nickname: nextNickname)
         }
+    }
+
+    private func restoreSession(_ platform: Platform) async {
+        guard let runtime = runtime(for: platform) else { return }
+        let saved = account(for: platform.id)
+        if let saved {
+            Self.syncNativeLogin(platformID: platform.id,
+                                 credentials: saved.credentials,
+                                 nickname: saved.nickname)
+            if hasAuth(platform, "restoreSession") {
+                _ = try? await runtime.invoke(
+                    source: platform.id, capability: "auth@1", member: "restoreSession",
+                    [.object(saved.credentials.mapValues { .string($0) })],
+                    timeout: 8
+                )
+            }
+        }
+        // getProfile 只是回填昵称/账号记录，不挡 ensureReady。
+        Task { [weak self] in
+            await self?.refreshProfile(platform, saved: saved)
+        }
+    }
+
+    private func refreshProfile(_ platform: Platform, saved: PluginAccount?) async {
+        guard let runtime = runtime(for: platform),
+              hasAuth(platform, "getProfile"),
+              let value = try? await runtime.invoke(
+                  source: platform.id, capability: "auth@1", member: "getProfile",
+                  [.object((saved?.credentials ?? [:]).mapValues { .string($0) })],
+                  timeout: 8
+              ) else { return }
+        let nickname = value["nickname"]?.string
+        let profileID = value["userId"]?.string ?? value["userid"]?.string
+            ?? value["uin"]?.string ?? value["id"]?.string
+        guard (nickname?.isEmpty == false) || (profileID?.isEmpty == false)
+        else { return }
+        var credentials = saved?.credentials ?? [:]
+        if let profileID, !profileID.isEmpty, profileID != "0" {
+            if (credentials["userid"] ?? "").isEmpty { credentials["userid"] = profileID }
+            if (credentials["uin"] ?? "").isEmpty { credentials["uin"] = profileID }
+        }
+        let nextNickname = (nickname?.isEmpty == false ? nickname : nil)
+            ?? saved?.nickname ?? platform.name
+        if saved == nil || credentials != saved?.credentials
+            || nextNickname != saved?.nickname {
+            saveAccount(PluginAccount(credentials: credentials,
+                                      nickname: nextNickname),
+                        for: platform.id)
+        }
+        Self.syncNativeLogin(platformID: platform.id,
+                             credentials: credentials,
+                             nickname: nextNickname)
     }
 
     // MARK: - 登录（auth@1：扫码 / 网页 / 短信，同 Coda）
@@ -665,7 +687,12 @@ final class PluginPlatformRegistry: ObservableObject {
             .compactMap(\.string)
         let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
                      "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
-        let level = order.first { declared.contains($0) } ?? "master"
+        // build77：此前只试声明里最高一档，这首歌没那一档插件就
+        // 报错、整首跳跨平台兜底，还经常只拿到标准音质。现在
+        // 同平台内从高到低逐档试（最多四档），拿得到的最高档
+        // 先播；全部拿不到才跨平台。不降能拿到的音质。
+        let declaredLevels = order.filter { declared.contains($0) }
+        let levels = declaredLevels.isEmpty ? ["master"] : Array(declaredLevels.prefix(4))
         let cacheKey = song.identityKey
         if let cached = playbackURLCache[cacheKey],
            Date().timeIntervalSince(cached.at) < 360 {
@@ -677,12 +704,12 @@ final class PluginPlatformRegistry: ObservableObject {
         let savedCredentials = account(for: platform.id)?.credentials
         let canRestore = hasAuth(platform, "restoreSession")
         let task = Task<URL?, Never> { [weak self] in
-            func attempt() async -> (url: URL?, error: PluginError?) {
+            func attempt(_ level: String, timeout: TimeInterval) async -> (url: URL?, error: PluginError?) {
                 do {
                     let value = try await runtime.invoke(
                         source: platform.id, capability: "playback.audio@1",
                         member: "getAudioSource", [entry.item, .string(level)],
-                        timeout: 20)
+                        timeout: timeout)
                     let text = value["url"]?.string ?? value["address"]?.string
                         ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string
                         ?? value.string
@@ -696,24 +723,39 @@ final class PluginPlatformRegistry: ObservableObject {
                         ?? PluginError.host("script", error.localizedDescription))
                 }
             }
-            var result = await attempt()
-            if result.url == nil, let savedCredentials, !savedCredentials.isEmpty,
-               canRestore, let error = result.error {
-                // build70：像登录/权限问题时，把保存的登录态重新喂给
-                // 插件再试一次（插件重启后 session 丢失、宿主恢复
-                // 时机没赶上都会这样），别直接判定播不了。
-                let hint = (error.code + " " + error.message).lowercased()
-                let looksLikeAuth = ["auth", "login", "登录", "登入", "权限",
-                                     "no-stream", "会员"].contains { hint.contains($0) }
-                if looksLikeAuth {
-                    BeansLogger.shared.log(
-                        "插件取流失败像登录问题，恢复登录态重试：\(platform.id) \(song.name)｜\(error.code) \(error.message)",
-                        level: .warn)
-                    _ = try? await runtime.invoke(
-                        source: platform.id, capability: "auth@1",
-                        member: "restoreSession",
-                        [.object(savedCredentials.mapValues { .string($0) })])
-                    result = await attempt()
+            var result: (url: URL?, error: PluginError?) = (nil, nil)
+            var usedLevel = levels[0]
+            var didRestore = false
+            for (index, level) in levels.enumerated() {
+                usedLevel = level
+                result = await attempt(level, timeout: index == 0 ? 20 : 12)
+                if result.url != nil { break }
+                // 超时/取消说明插件本身卡住，再逐档试只会更久转圈。
+                if result.error?.code == "timeout" || result.error?.code == "cancelled" {
+                    break
+                }
+                if !didRestore, let savedCredentials, !savedCredentials.isEmpty,
+                   canRestore, let error = result.error {
+                    // build70：像登录/权限问题时，把保存的登录态重新喂给
+                    // 插件再试一次（插件重启后 session 丢失、宿主恢复
+                    // 时机没赶上都会这样），别直接判定播不了。
+                    let hint = (error.code + " " + error.message).lowercased()
+                    let looksLikeAuth = ["auth", "login", "登录", "登入", "权限",
+                                         "no-stream", "会员"].contains { hint.contains($0) }
+                    if looksLikeAuth {
+                        didRestore = true
+                        BeansLogger.shared.log(
+                            "插件取流失败像登录问题，恢复登录态重试：\(platform.id) \(song.name)｜\(error.code) \(error.message)",
+                            level: .warn)
+                        _ = try? await runtime.invoke(
+                            source: platform.id, capability: "auth@1",
+                            member: "restoreSession",
+                            [.object(savedCredentials.mapValues { .string($0) })],
+                            timeout: 8)
+                        result = await attempt(level, timeout: 12)
+                        if result.url != nil { break }
+                        if result.error?.code == "timeout" { break }
+                    }
                 }
             }
             guard let url = result.url else {
@@ -724,7 +766,7 @@ final class PluginPlatformRegistry: ObservableObject {
                 }
                 return nil
             }
-            BeansLogger.shared.log("插件取流：\(platform.id) \(level) \(song.name)", level: .info)
+            BeansLogger.shared.log("插件取流：\(platform.id) \(usedLevel) \(song.name)", level: .info)
             await MainActor.run {
                 self?.playbackURLCache[cacheKey] = (url, Date())
             }
@@ -935,18 +977,47 @@ final class PluginPlatformRegistry: ObservableObject {
            !cached.shelves.isEmpty {
             return cached.shelves
         }
-        var shelves: [PluginHomeShelf] = []
-        for platform in platforms
-        where platform.enabled && platform.pluginID != nil
-            && platform.id != "spotify"
-            && (onlyPlatformID == nil || onlyPlatformID == platform.id) {
+        // build77：各平台栏目并行拉。此前串行 await 每个插件的
+        // getHomeFeed，全部拉完首页才显示，慢的一个平台拖住
+        // 所有卡片（打开软件卡片图半天才出来）。结果仍按平台
+        // 原顺序拼，卡片顺序不变。
+        let targets = platforms.filter {
+            $0.enabled && $0.pluginID != nil && $0.id != "spotify"
+                && (onlyPlatformID == nil || onlyPlatformID == $0.id)
+        }
+        var byIndex: [Int: [PluginHomeShelf]] = [:]
+        await withTaskGroup(of: (Int, [PluginHomeShelf]).self) { group in
+            for (index, platform) in targets.enumerated() {
+                group.addTask {
+                    (index, await self.homeShelves(for: platform))
+                }
+            }
+            for await (index, platformShelves) in group {
+                byIndex[index] = platformShelves
+            }
+        }
+        let shelves = targets.indices.flatMap { byIndex[$0] ?? [] }
+        if let onlyPlatformID {
+            if !shelves.isEmpty {
+                homeShelvesCache[onlyPlatformID] = (Date(), shelves)
+            }
+        } else {
+            for platformID in Set(shelves.map(\.platformID)) {
+                homeShelvesCache[platformID] = (
+                    Date(), shelves.filter { $0.platformID == platformID })
+            }
+        }
+        return shelves
+    }
+
+    private func homeShelves(for platform: Platform) async -> [PluginHomeShelf] {
             var platformShelves: [PluginHomeShelf] = []
             if let registration = registration(for: platform),
                registration.has("coda.home@1", "getHomeFeed"),
                let runtime = runtime(for: platform),
                let feed = try? await runtime.invoke(
                 source: platform.id, capability: "coda.home@1",
-                member: "getHomeFeed", []),
+                member: "getHomeFeed", [], timeout: 15),
                let feedObject = feed.object {
                 let blocks = registration.value("coda.home@1", "blocks")?.array ?? []
                 // 声明顺序优先；没声明 blocks 的按 feed 键名兜底出栏。
@@ -1010,19 +1081,7 @@ final class PluginPlatformRegistry: ObservableObject {
                         title: "为你推荐", songs: songs))
                 }
             }
-            shelves += platformShelves
-        }
-        if let onlyPlatformID {
-            if !shelves.isEmpty {
-                homeShelvesCache[onlyPlatformID] = (Date(), shelves)
-            }
-        } else {
-            for platformID in Set(shelves.map(\.platformID)) {
-                homeShelvesCache[platformID] = (
-                    Date(), shelves.filter { $0.platformID == platformID })
-            }
-        }
-        return shelves
+            return platformShelves
     }
 
     /// 点开插件歌单取歌（catalog@1.getPlaylistDetail）。

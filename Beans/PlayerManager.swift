@@ -990,6 +990,10 @@ final class PlayerManager: NSObject, ObservableObject {
         playbackLoadWatchdogWorkItem = nil
         thirdPartyPrefetchTask?.cancel()
         thirdPartyPrefetchTask = nil
+        // build77：切歌时也停掉旧的插件预取轮次，别让过时预取
+        // 继续占插件队列、拖慢当前这首取流。
+        pluginPrefetchTask?.cancel()
+        pluginPrefetchTask = nil
         qqThirdPartyFallbackSongKey = nil
         stopListeningSegment()
         flushListeningDuration()
@@ -1365,13 +1369,18 @@ final class PlayerManager: NSObject, ObservableObject {
         // 同一首歌在途合并不会重复调插件。
         pluginPrefetchTask?.cancel()
         pluginPrefetchTask = Task { [weak self] in
-            for nextSong in upcoming {
+            // build77：只预取紧接着的下一首。此前连预取两首，
+            // 第二首的取流占着插件队列，用户切歌时当前首反而排队。
+            for nextSong in upcoming.prefix(1) {
                 if Task.isCancelled { return }
                 guard self != nil else { return }
                 _ = await PluginPlatformRegistry.shared.pluginPlaybackURL(for: nextSong)
             }
         }
-        guard externalSourcesEnabled else { return }
+        // build77：当前歌是官方/插件流时不再预取第三方解析。
+        // 此前每首开播都跑一轮音源解析抢带宽和 CPU，切歌和
+        // 缓冲都被拖慢；真需要兜底时再现解析。
+        guard currentWasThirdParty, externalSourcesEnabled else { return }
 
         thirdPartyPrefetchTask?.cancel()
         let quality = NetworkAudioQuality.thirdPartyPreferred

@@ -1313,7 +1313,14 @@ final class BeansCoverImageStore {
         memoryCache.setObject(image, forKey: key, cost: cacheCost(of: image))
     }
     private static let diskCacheLimit = 300 * 1024 * 1024
-    private static let diskQueue = DispatchQueue(label: "com.beans.music.cover-image-cache", qos: .utility)
+    // build77：此前串行队列，打开首页几十张封面排队读磁盘，
+    // 每存一张还全目录扫描清理（trim），图一张一张慢慢出。
+    // 改并发队列，清理限频到一分钟一次。
+    private static let diskQueue = DispatchQueue(
+        label: "com.beans.music.cover-image-cache", qos: .utility,
+        attributes: .concurrent)
+    private static let trimLock = NSLock()
+    private static var lastTrimAt = Date.distantPast
     private static let diskCacheDirectory: URL = {
         let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let directory = root.appendingPathComponent("BeansCoverImageFiles", isDirectory: true)
@@ -1327,7 +1334,7 @@ final class BeansCoverImageStore {
         // 卡片优先；慢图 15 秒放弃露出渐变底，不拖整排卡片。
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 30
-        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.httpMaximumConnectionsPerHost = 8
         configuration.waitsForConnectivity = false
         configuration.urlCache = URLCache(
             memoryCapacity: 50 * 1024 * 1024,
@@ -1352,7 +1359,6 @@ final class BeansCoverImageStore {
         if let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
            let image = UIImage(data: data) {
             storeInMemory(image, forKey: url as NSURL)
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
             return image
         }
         var request = URLRequest(url: url)
@@ -1417,7 +1423,6 @@ final class BeansCoverImageStore {
             if let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
                let cachedImage = decodedImage(data: data, maxPixelSize: maxPixelSize) {
                 storeInMemory(cachedImage, forKey: key)
-                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
                 image = cachedImage
             } else {
                 var request = URLRequest(url: url)
@@ -1474,6 +1479,13 @@ final class BeansCoverImageStore {
 
     private static func prefetch(url: URL) async {
         if memoryCache.object(forKey: url as NSURL) != nil { return }
+        // build77：磁盘文件缓存里已有就别再下载。此前只查内存，
+        // 每次启动预取把已缓存封面重下一遍，和首屏卡片抢带宽。
+        let existing = diskFileURL(for: url)
+        if let size = (try? FileManager.default.attributesOfItem(
+            atPath: existing.path))?[.size] as? NSNumber, size.intValue > 0 {
+            return
+        }
         do {
             var request = URLRequest(url: url)
             request.cachePolicy = .returnCacheDataElseLoad
@@ -1499,7 +1511,11 @@ final class BeansCoverImageStore {
             do {
                 try FileManager.default.createDirectory(at: diskCacheDirectory, withIntermediateDirectories: true)
                 try data.write(to: destination, options: .atomic)
-                trimDiskCacheIfNeeded()
+                trimLock.lock()
+                let shouldTrim = Date().timeIntervalSince(lastTrimAt) > 60
+                if shouldTrim { lastTrimAt = Date() }
+                trimLock.unlock()
+                if shouldTrim { trimDiskCacheIfNeeded() }
             } catch {
                 // Disk caching is opportunistic; rendering falls back to URLCache or the network.
             }

@@ -32,7 +32,9 @@ final class CoverImagePrefetcher {
         urls.formUnion(Self.urls(in: SyncedPlaylistCache.shared.allCachedPlaylists()))
         urls.formUnion(Self.urls(in: SyncedPlaylistCache.shared.allCachedSongs()))
         urls.formUnion(Self.urls(in: DetailSongsCache.shared.allCachedSongs()))
-        schedule(urls)
+        // build77：启动预取延后几秒、量也收小，先让首屏正在看的
+        // 卡片图下完，别一打开就和它们抢带宽和磁盘队列。
+        schedule(urls, delaySeconds: 4)
     }
 
     /// build57：切歌前提前拉接下来几首的封面，切过去不闪空白。
@@ -45,15 +47,18 @@ final class CoverImagePrefetcher {
         schedule(Self.urls(in: snapshot))
     }
 
-    private func schedule(_ urls: Set<URL>) {
-        // build75：启动预加载此前把所有缓存歌单/历史的封面全排上
-        // 下载，和正在看的首页卡片抢带宽，图片反而加载慢。
-        // 每批最多预拉 120 张，够首屏和接下来几首用。
-        let pending = Set(urls.subtracting(scheduledURLs).prefix(120))
+    private func schedule(_ urls: Set<URL>, delaySeconds: Double = 0) {
+        // build75/77：预加载和正在看的首页卡片抢带宽，图片反而
+        // 加载慢。每批最多预拉 36 张，其余进入页面时按需加载。
+        let pending = Set(urls.subtracting(scheduledURLs).prefix(36))
         guard !pending.isEmpty else { return }
         if scheduledURLs.count > 2000 { scheduledURLs.removeAll() }
         scheduledURLs.formUnion(pending)
         Task.detached(priority: .utility) {
+            if delaySeconds > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            }
             await BeansCoverImageStore.prefetch(urls: pending)
         }
     }
