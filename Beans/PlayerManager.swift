@@ -224,6 +224,23 @@ final class PlayerManager: NSObject, ObservableObject {
     /// 提前解析下一首第三方地址，切歌时直接命中 UnblockService 的短缓存。
     private var thirdPartyPrefetchTask: Task<Void, Never>?
     private var pluginPrefetchTask: Task<Void, Never>?
+    /// build82：Apple Music 歌改用系统应用内播放器
+    /// （MPMusicPlayerController.applicationMusicPlayer）播
+    /// Apple 本身：不跳出 Zmusic、不再跨平台搜别家同名歌。
+    /// 此前 build78 用 systemMusicPlayer+打开 Apple Music App
+    /// 被用户否掉（点了就跳自带软件）；build79-81 跨平台匹配
+    /// 又慢、徽标还明说别家平台。应用内播放器是第三条路。
+    private var appleAppPlayer: MPMusicPlayerController?
+    private var appleAppPlayerTimer: Timer?
+    private var appleAppPlayerSongKey: String?
+    private var appleAppPlayerStartedAt: Date?
+    private var appleAppPlayerConfirmed = false
+    private var appleAppPlayerResumeAt: Double = 0
+    private var appleAppPlayerCatalogID: String?
+    private var appleAppPlayerPausedSince: Date?
+    /// 本首歌应用内播放已失败过、已落回跨平台匹配时置位，
+    /// 避免失败收尾重进 loadCurrent 又试一遍应用内播放。
+    private var appleAppPlayerBypassSongKey: String?
     private static let nowPlayingArtworkCache = NSCache<NSURL, UIImage>()
 
     private let historyKey = "beans.history"
@@ -339,6 +356,12 @@ final class PlayerManager: NSObject, ObservableObject {
     /// （第三方解析结果 / QQ 官方实际档位），未知时回退到当前设置音质；
     /// build51 起后面带实际来源，如「母带 · QQ音乐」「无损 · 第三方解析」。
     var currentQualityLabel: String {
+        // build82：Apple 歌在软件内用 Apple 本身播，徽标就写
+        // Apple Music，不再显示别家平台+标准档。
+        if appleAppPlayerSongKey != nil,
+           appleAppPlayerSongKey == currentSong?.identityKey {
+            return "Apple Music"
+        }
         let quality: String
         if let active = activeThirdPartyQuality {
             quality = Self.qualityBadgeLabel(active)
@@ -565,6 +588,41 @@ final class PlayerManager: NSObject, ObservableObject {
 
     func togglePlayPause() {
         guard ensurePlaybackAllowed() else { return }
+        // build82：Apple 歌走应用内播放器，播放/暂停也走它，
+        // AVPlayer 这时是 nil，不能落到下面重新 loadCurrent。
+        if let applePlayer = appleAppPlayer,
+           appleAppPlayerSongKey == currentSong?.identityKey {
+            clearAudioRecoveryIntent()
+            if applePlayer.playbackState == .playing || isPlaying {
+                applePlayer.pause()
+                isPlaying = false
+                isBuffering = false
+                appleAppPlayerPausedSince = nil
+                stopListeningSegment()
+                resetListeningProgress()
+            } else {
+                // 自然播完后状态是 stopped，play() 从头播这首；
+                // 进度游标先归零，别让定时器按旧进度判结束。
+                if applePlayer.playbackState == .stopped {
+                    appleAppPlayerConfirmed = false
+                    progress = 0
+                    lyricProgress = 0
+                }
+                applePlayer.play()
+                isPlaying = true
+                loadFailed = false
+                isBuffering = !appleAppPlayerConfirmed
+                if !appleAppPlayerConfirmed {
+                    appleAppPlayerStartedAt = Date()
+                }
+                appleAppPlayerPausedSince = nil
+                startAppleAppPlayerTimer(generation: loadGeneration)
+                startListeningSegment()
+            }
+            savePersistedPlaybackState()
+            updateNowPlaying()
+            return
+        }
         guard let player else {
             guard currentSong != nil else { return }
             if isBuffering {
@@ -624,6 +682,7 @@ final class PlayerManager: NSObject, ObservableObject {
         guard ensurePlaybackAllowed() else { return }
         guard !queue.isEmpty else { return }
         // 直接切换到上一首（不再做“播放超过 3 秒先重头播放”的判断）
+        appleAppPlayerBypassSongKey = nil
         if playMode == .shuffle {
             orderPosition = (orderPosition - 1 + playOrder.count) % playOrder.count
             currentIndex = playOrder[orderPosition]
@@ -642,6 +701,10 @@ final class PlayerManager: NSObject, ObservableObject {
         lyricProgress = clamped
         resetListeningProgress()
         seekRevision &+= 1
+        if let applePlayer = appleAppPlayer,
+           appleAppPlayerSongKey == currentSong?.identityKey {
+            applePlayer.currentPlaybackTime = clamped
+        }
         player?.seek(
             to: CMTime(seconds: clamped, preferredTimescale: 600),
             toleranceBefore: .zero,
@@ -665,6 +728,10 @@ final class PlayerManager: NSObject, ObservableObject {
         progress = target
         lyricProgress = target
         resetListeningProgress()
+        if let applePlayer = appleAppPlayer,
+           appleAppPlayerSongKey == currentSong?.identityKey {
+            applePlayer.currentPlaybackTime = target
+        }
         player?.seek(
             to: CMTime(seconds: target, preferredTimescale: 600),
             toleranceBefore: .zero,
@@ -712,7 +779,10 @@ final class PlayerManager: NSObject, ObservableObject {
 
     func setRate(_ newRate: Double) {
         rate = newRate
-        if isPlaying {
+        if let applePlayer = appleAppPlayer,
+           appleAppPlayerSongKey == currentSong?.identityKey {
+            applePlayer.currentPlaybackRate = Float(newRate)
+        } else if isPlaying {
             player?.playImmediately(atRate: Float(newRate))
         }
         updateNowPlaying()
@@ -801,6 +871,7 @@ final class PlayerManager: NSObject, ObservableObject {
     func retryCurrent() {
         guard ensurePlaybackAllowed() else { return }
         loadFailed = false
+        appleAppPlayerBypassSongKey = nil
         resetCrossPlatformFallbackState()
         loadCurrent()
     }
@@ -885,6 +956,7 @@ final class PlayerManager: NSObject, ObservableObject {
     private func pausePlayback() {
         clearAudioRecoveryIntent()
         isPlaying = false
+        appleAppPlayer?.pause()
         player?.pause()
         stopListeningSegment()
         stopAudioSessionWatchdog()
@@ -895,6 +967,11 @@ final class PlayerManager: NSObject, ObservableObject {
     // would advance during buffering and ignore playback speed changes.
     @MainActor
     func currentPlaybackTime() -> Double {
+        if let applePlayer = appleAppPlayer,
+           appleAppPlayerSongKey == currentSong?.identityKey {
+            let time = applePlayer.currentPlaybackTime
+            return time.isFinite ? max(0, time) : progress
+        }
         guard !isBuffering, let time = player?.currentTime().seconds, time.isFinite else { return progress }
         return max(0, time)
     }
@@ -918,6 +995,9 @@ final class PlayerManager: NSObject, ObservableObject {
     }
 
     private func advance() {
+        // 换到下一首后，上一首 Apple 应用内播放失败的标记作废，
+        // 以后队列转回来还能再试 Apple 本身。
+        appleAppPlayerBypassSongKey = nil
         resetCrossPlatformFallbackState()
         switch playMode {
         case .shuffle:
@@ -931,6 +1011,7 @@ final class PlayerManager: NSObject, ObservableObject {
     }
 
     private func jumpToOrderPosition(_ index: Int) {
+        appleAppPlayerBypassSongKey = nil
         resetCrossPlatformFallbackState()
         currentIndex = index
         if playMode == .shuffle {
@@ -949,19 +1030,309 @@ final class PlayerManager: NSObject, ObservableObject {
     private func restartCurrent() {
         guard ensurePlaybackAllowed() else { return }
         seek(to: 0)
-        player?.playImmediately(atRate: Float(rate))
+        if let applePlayer = appleAppPlayer,
+           appleAppPlayerSongKey == currentSong?.identityKey {
+            appleAppPlayerConfirmed = false
+            appleAppPlayerStartedAt = Date()
+            appleAppPlayerPausedSince = nil
+            isBuffering = true
+            applePlayer.play()
+            startAppleAppPlayerTimer(generation: loadGeneration)
+        } else {
+            player?.playImmediately(atRate: Float(rate))
+        }
         isPlaying = true
         startListeningSegment()
         updateNowPlaying()
     }
 
-    // build79：Apple Music 歌留在软件里播（同 Coda 逻辑，查过
-    // Coda 源码：Apple 插件无播放能力、FairPlay 无法在宿主内
-    // 播放，Coda 靠跨平台匹配同名歌兜底，默认开启）。build78
-    // 跳到 Apple Music App 是改错了，已撤掉；Apple 歌在下面
-    // 直接走全平台并行匹配，不先等插件取流超时。
+    // build82：Apple Music 歌用系统应用内播放器
+    // （MPMusicPlayerController.applicationMusicPlayer）在
+    // Zmusic 里直接播 Apple 本身。build78 跳到 Apple Music
+    // App 被用户否掉；build79-81 跨平台匹配别家同名歌又慢，
+    // 徽标还明说 QQ 标准版，用户反馈「转了半天来到 qq
+    // 标准版了」「太卡了」。应用内播放器不跳出软件、不搜
+    // 别家，音质是 Apple Music 本身的。只有拿不到 catalog
+    // id、没授权、或 10 秒还没出声时，才落回原来的跨平台
+    // 匹配兜底（不降音质那套不变）。
     static func isAppleMusicSong(_ song: Song) -> Bool {
         PluginPlatformRegistry.pluginSongItem(forKey: song.identityKey)?.platformID == "applemusic"
+    }
+
+    /// Apple 插件歌曲的 catalog id：条目 id 本身是数字，或从
+    /// 条目带的 music.apple.com 链接里提取（build78 已验证
+    /// 这条路能定位到歌，只是当时跳出了软件）。
+    private static func appleMusicCatalogID(for song: Song) -> String? {
+        guard let entry = PluginPlatformRegistry.pluginSongItem(forKey: song.identityKey),
+              entry.platformID == "applemusic" else { return nil }
+        for key in ["id", "catalogId", "catalogID", "storeId", "storeID",
+                    "playbackStoreId", "playbackStoreID", "appleMusicId",
+                    "appleMusicID", "trackId", "trackID"] {
+            let raw = entry.item[key]?.string?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !raw.isEmpty, raw.allSatisfy(\.isNumber) { return raw }
+        }
+        for key in ["url", "link", "shareUrl", "webUrl", "href"] {
+            guard let text = entry.item[key]?.string,
+                  text.contains("music.apple.com") else { continue }
+            if let range = text.range(of: #"i=(\d+)"#, options: .regularExpression) {
+                return String(text[range].dropFirst(2))
+            }
+            let last = text.split(separator: "/").last.map(String.init) ?? ""
+            let digits = last.prefix(while: \.isNumber)
+            if !digits.isEmpty { return String(digits) }
+        }
+        return nil
+    }
+
+    private var isAppleAppPlayerActive: Bool {
+        appleAppPlayer != nil
+            && appleAppPlayerSongKey != nil
+            && appleAppPlayerSongKey == currentSong?.identityKey
+    }
+
+    /// 停掉应用内播放器并清状态。切到非 Apple 歌、失败兜底、
+    /// 后台封禁时都要停，不然 Apple 的声音会和 AVPlayer 叠。
+    private func stopAppleAppPlayer() {
+        appleAppPlayerTimer?.invalidate()
+        appleAppPlayerTimer = nil
+        if let applePlayer = appleAppPlayer {
+            applePlayer.pause()
+            applePlayer.stop()
+        }
+        appleAppPlayer = nil
+        appleAppPlayerSongKey = nil
+        appleAppPlayerCatalogID = nil
+        appleAppPlayerStartedAt = nil
+        appleAppPlayerConfirmed = false
+        appleAppPlayerResumeAt = 0
+        appleAppPlayerPausedSince = nil
+    }
+
+    private func startAppleAppPlayer(
+        song: Song,
+        catalogID: String,
+        resumeAt: Double,
+        autoplay: Bool,
+        generation: Int
+    ) {
+        removeCurrentObservers()
+        prepareForSystemPlayback()
+        configureAudioSession()
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+        appleAppPlayerSongKey = song.identityKey
+        appleAppPlayerCatalogID = catalogID
+        appleAppPlayerConfirmed = false
+        appleAppPlayerResumeAt = resumeAt
+        appleAppPlayerStartedAt = nil
+        appleAppPlayerPausedSince = nil
+        activeThirdPartyQuality = nil
+        activeQQOfficialBR = nil
+        activePlaybackSourceLabel = "Apple Music"
+        isBuffering = autoplay
+        isPlaying = autoplay
+        loadFailed = false
+        updateNowPlaying()
+        BeansLogger.shared.log(
+            "Apple 歌应用内播放：\(song.name)｜catalog=\(catalogID)",
+            level: .info)
+        // 先要媒体库授权（build78 已弹过一次，授权后这里直接过）。
+        // 没授权就不硬等，立刻落回跨平台匹配并告诉用户原因。
+        MPMediaLibrary.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      generation == self.loadGeneration,
+                      self.currentSong?.identityKey == song.identityKey,
+                      self.appleAppPlayerSongKey == song.identityKey else { return }
+                guard status == .authorized else {
+                    self.fallbackFromAppleAppPlayer(
+                        song: song,
+                        reason: "没有 Apple Music 授权",
+                        toast: "没给 Apple Music 授权，先用别家同名歌播")
+                    return
+                }
+                let applePlayer = MPMusicPlayerController.applicationMusicPlayer
+                self.appleAppPlayer = applePlayer
+                applePlayer.repeatMode = .none
+                applePlayer.shuffleMode = .off
+                applePlayer.currentPlaybackRate = Float(self.rate)
+                applePlayer.setQueue(with: [catalogID])
+                applePlayer.prepareToPlay { [weak self] error in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              generation == self.loadGeneration,
+                              self.appleAppPlayerSongKey == song.identityKey else { return }
+                        if let error {
+                            BeansLogger.shared.log(
+                                "Apple 应用内播放准备失败：\(song.name)｜\(error.localizedDescription)",
+                                level: .warn)
+                        }
+                        if resumeAt > 0.5 {
+                            applePlayer.currentPlaybackTime = resumeAt
+                        }
+                        if autoplay, self.isPlaying {
+                            applePlayer.play()
+                        }
+                    }
+                }
+                if autoplay {
+                    self.appleAppPlayerStartedAt = Date()
+                    applePlayer.play()
+                    self.startListeningSegment()
+                    if self.lastCountedSongID != song.identityKey {
+                        self.bumpPlayCount(song)
+                        self.lastCountedSongID = song.identityKey
+                    }
+                }
+                self.startAppleAppPlayerTimer(generation: generation)
+                self.startAudioSessionWatchdogIfNeeded()
+                self.updateNowPlaying()
+                // 下一首照常预取（Apple 歌预取里会跳过），
+                // 切歌不用现等取流。
+                self.prefetchNextThirdPartyIfNeeded(
+                    currentWasThirdParty: false, song: song)
+            }
+        }
+    }
+
+    private func startAppleAppPlayerTimer(generation: Int) {
+        appleAppPlayerTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.handleAppleAppPlayerTick(generation: generation)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        appleAppPlayerTimer = timer
+    }
+
+    private func handleAppleAppPlayerTick(generation: Int) {
+        guard generation == loadGeneration,
+              let applePlayer = appleAppPlayer,
+              let song = currentSong,
+              appleAppPlayerSongKey == song.identityKey else {
+            appleAppPlayerTimer?.invalidate()
+            appleAppPlayerTimer = nil
+            return
+        }
+        let state = applePlayer.playbackState
+        let time = applePlayer.currentPlaybackTime
+        // 自然播完：队列只有一首，播完状态变 stopped。先判
+        // 结束再更新进度，不然结束时 time 归零会把进度抹掉。
+        if appleAppPlayerConfirmed, state == .stopped {
+            handleAppleAppPlayerEnded()
+            return
+        }
+        if let itemDuration = applePlayer.nowPlayingItem?.playbackDuration,
+           itemDuration.isFinite, itemDuration > 0,
+           abs(itemDuration - duration) > 0.25 {
+            duration = itemDuration
+        }
+        if state == .playing {
+            appleAppPlayerPausedSince = nil
+            if !appleAppPlayerConfirmed {
+                // nowPlayingItem 对得上 catalog id 才算真出声；
+                // 对不上说明系统播的是别的队列，不能确认。
+                let storeID = applePlayer.nowPlayingItem?.playbackStoreID
+                if storeID == nil || storeID == appleAppPlayerCatalogID {
+                    appleAppPlayerConfirmed = true
+                    isBuffering = false
+                    loadFailed = false
+                    BeansLogger.shared.log(
+                        "Apple 应用内播放已出声：\(song.name)",
+                        level: .info)
+                    updateNowPlaying()
+                }
+            }
+            if !isPlaying {
+                isPlaying = true
+                startListeningSegment()
+                updateNowPlaying()
+            }
+        } else if appleAppPlayerConfirmed,
+                  state == .paused || state == .interrupted {
+            // 耳机拔掉/来电等系统暂停：等 2 秒再同步 UI，
+            // 中途缓冲的短暂 paused 不误报成用户暂停。
+            if appleAppPlayerPausedSince == nil {
+                appleAppPlayerPausedSince = Date()
+            } else if isPlaying,
+                      Date().timeIntervalSince(appleAppPlayerPausedSince!) >= 2 {
+                isPlaying = false
+                isBuffering = false
+                stopListeningSegment()
+                resetListeningProgress()
+                updateNowPlaying()
+            }
+        }
+        // 还没出声就等太久：别让用户干转圈，落回跨平台匹配。
+        // 用户自己暂停了（isPlaying=false）不算失败。
+        if !appleAppPlayerConfirmed, isPlaying,
+           let startedAt = appleAppPlayerStartedAt,
+           Date().timeIntervalSince(startedAt) >= 10 {
+            fallbackFromAppleAppPlayer(
+                song: song,
+                reason: "10 秒还没出声",
+                toast: "Apple Music 这首没播起来，换别家同名歌")
+            return
+        }
+        guard time.isFinite, time >= 0 else { return }
+        // 续播位置还没生效时 time 是 0，别把进度打回开头。
+        if !appleAppPlayerConfirmed, appleAppPlayerResumeAt > 0.5,
+           time < appleAppPlayerResumeAt - 1 {
+            return
+        }
+        if abs(time - progress) >= 0.18 || state == .playing {
+            progress = time
+            lyricProgress = time
+            refreshLockLyric(at: time)
+            if abs(time - lastPersistedProgress) >= 5.0 {
+                lastPersistedProgress = time
+                savePersistedPlaybackState()
+            }
+        }
+    }
+
+    private func handleAppleAppPlayerEnded() {
+        appleAppPlayerTimer?.invalidate()
+        appleAppPlayerTimer = nil
+        appleAppPlayerConfirmed = false
+        appleAppPlayerPausedSince = nil
+        if stopAfterCurrentSong {
+            stopAfterCurrentSong = false
+            pausePlayback()
+        } else if playMode == .repeatOne {
+            restartCurrent()
+        } else if playMode == .sequential,
+                  currentIndex >= queue.count - 1 {
+            isPlaying = false
+            isBuffering = false
+            progress = duration
+            lyricProgress = duration
+            stopListeningSegment()
+            stopAudioSessionWatchdog()
+            updateNowPlaying()
+        } else {
+            advance()
+            loadCurrent()
+        }
+    }
+
+    /// 应用内播放这首失败：标记本首不再试 Apple，直接重进
+    /// loadCurrent 走原来的跨平台匹配（最高音质优先不变）。
+    private func fallbackFromAppleAppPlayer(
+        song: Song,
+        reason: String,
+        toast: String
+    ) {
+        guard currentSong?.identityKey == song.identityKey else { return }
+        BeansLogger.shared.log(
+            "Apple 应用内播放失败，落回跨平台匹配：\(song.name)｜\(reason)",
+            level: .warn)
+        let resume = progress
+        appleAppPlayerBypassSongKey = song.identityKey
+        stopAppleAppPlayer()
+        Task { @MainActor in
+            ToastCenter.shared.show(toast, duration: 2)
+        }
+        loadCurrent(resumeAt: resume)
     }
 
     private func loadCurrent(
@@ -1020,7 +1391,12 @@ final class PlayerManager: NSObject, ObservableObject {
         flushListeningDuration()
         resetListeningProgress()
         let initialProgress = max(0, min(resumeAt ?? 0, max(displaySong.duration, 0)))
+        resolveWatchdogWorkItem?.cancel()
+        resolveWatchdogWorkItem = nil
         // 切歌时同时解除旧 item，避免旧音频在新播放器建立期间残留输出。
+        // build82：上一首如果是 Apple 应用内播放，也一并停掉，
+        // 不能和新歌的 AVPlayer 叠着出声。
+        stopAppleAppPlayer()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -1032,6 +1408,24 @@ final class PlayerManager: NSObject, ObservableObject {
         isBuffering = true
         loadFailed = false
         loadStartedAt = Date()
+        // build82：Apple Music 歌先走应用内播放器播 Apple
+        // 本身，不进下面的跨平台匹配。后台候选（streamSong
+        // 非 nil）是匹配兜底的结果，不走这里；本首刚失败过
+        // （bypass 标记）也不再试，直接匹配别家。
+        if streamSong == nil,
+           appleAppPlayerBypassSongKey != displaySong.identityKey,
+           Self.isAppleMusicSong(displaySong),
+           let catalogID = Self.appleMusicCatalogID(for: displaySong) {
+            pushHistory(displaySong)
+            savePersistedPlaybackState()
+            startAppleAppPlayer(
+                song: displaySong,
+                catalogID: catalogID,
+                resumeAt: initialProgress,
+                autoplay: autoplay,
+                generation: generation)
+            return
+        }
         if song.source != .webdav {
             // 看门狗按队列原曲身份守候选取流，候选身份与显示不一致
             // 时也不能失效（build80 候选播不了长时间转圈的根因之一）。
@@ -1067,11 +1461,11 @@ final class PlayerManager: NSObject, ObservableObject {
             // 两轮叠加经常超过看门狗、用户看到的就是播不了。
             // 现在点开直接全平台并行匹配（网易云也在内），
             // 候选队列逐个试，最高音质优先不降音质。
-            // build79：Apple Music 也直接并行匹配。build76 让它
-            // 先走插件取流是前提错误——Apple 插件清单根本没声明
-            // 播放能力（FairPlay），先等它超时/失败才匹配，
-            // 就是用户说的卡、还一路跳别家。Coda 也是直接
-            // 跨平台匹配同名歌留在软件里播。
+            // build82：Apple Music 正常走上面的应用内播放器，
+            // 走到这里说明拿不到 catalog id 或应用内播放刚
+            // 失败过，这时才并行匹配别家同名歌兜底。插件
+            // getAudioSource 对 Apple 没用（清单没声明播放
+            // 能力、FairPlay），不要再让它先等插件超时。
             if streamSong == nil, song.id < 0, song.source != .bilibili, song.source != .webdav {
                 let started = await MainActor.run { () -> Bool in
                     guard generation == self.loadGeneration,
@@ -1432,9 +1826,8 @@ final class PlayerManager: NSObject, ObservableObject {
             for nextSong in upcoming.prefix(1) {
                 if Task.isCancelled { return }
                 guard self != nil else { return }
-                // Apple 插件没有播放能力，预取它的插件取流
-                // 纯占队列、拖慢当前首，直接跳过；点开时直接
-                // 并行匹配，不靠预取。
+                // Apple 歌走应用内播放器，不靠插件取流；
+                // 预取它的插件地址纯占队列、拖慢当前首，跳过。
                 if Self.isAppleMusicSong(nextSong) { continue }
                 _ = await PluginPlatformRegistry.shared.pluginPlaybackURL(for: nextSong)
             }
@@ -1980,6 +2373,8 @@ final class PlayerManager: NSObject, ObservableObject {
         // 播放器自己的 stall/load 看门狗管。
         resolveWatchdogWorkItem?.cancel()
         resolveWatchdogWorkItem = nil
+        // AVPlayer 出声前确保 Apple 应用内播放器已停，不叠声。
+        stopAppleAppPlayer()
         if isThirdParty {
             let quality = thirdPartyQuality ?? NetworkAudioQuality.thirdPartyPreferred
             activeThirdPartyQuality = quality
@@ -2898,6 +3293,7 @@ final class PlayerManager: NSObject, ObservableObject {
         playbackConfirmationWorkItem?.cancel()
         failureAutoSkipWorkItem?.cancel()
         failureAutoSkipWorkItem = nil
+        stopAppleAppPlayer()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         removeCurrentObservers()
@@ -3236,6 +3632,7 @@ final class PlayerManager: NSObject, ObservableObject {
             if !mixesWithOthers {
                 isPlaying = false
                 stopListeningSegment()
+                appleAppPlayer?.pause()
                 player?.pause()
                 updateNowPlaying()
             } else {
@@ -3381,6 +3778,17 @@ final class PlayerManager: NSObject, ObservableObject {
             return
         }
         guard let currentPlayer = player else {
+            // build82：Apple 应用内播放没有 AVPlayer，只重申
+            // 锁屏信息，别把看门狗停掉后锁屏被别的 App 抢走。
+            if isAppleAppPlayerActive {
+                let uptime = ProcessInfo.processInfo.systemUptime
+                if isPlaying,
+                   uptime - lastNowPlayingRefreshUptime >= 0.6 {
+                    lastNowPlayingRefreshUptime = uptime
+                    refreshNowPlayingOwnership()
+                }
+                return
+            }
             stopAudioSessionWatchdog()
             return
         }
@@ -3453,6 +3861,26 @@ final class PlayerManager: NSObject, ObservableObject {
             return
         }
 
+        // build82：Apple 应用内播放时 AVPlayer 本来就是 nil，
+        // 恢复时直接让它续播，别误判成播放器没了而整首重载。
+        if isAppleAppPlayerActive, let applePlayer = appleAppPlayer {
+            applePlayer.play()
+            isPlaying = true
+            isBuffering = !appleAppPlayerConfirmed
+            if !appleAppPlayerConfirmed {
+                appleAppPlayerStartedAt = Date()
+            }
+            appleAppPlayerPausedSince = nil
+            startAppleAppPlayerTimer(generation: loadGeneration)
+            startListeningSegment()
+            audioLossInProgress = false
+            shouldResumeAfterAudioLoss = false
+            interruptionInProgress = false
+            wasPlayingBeforeInterruption = false
+            startAudioSessionWatchdogIfNeeded()
+            refreshNowPlayingOwnership()
+            return
+        }
         guard let currentPlayer = player else {
             let resume = progress
             clearAudioRecoveryIntent()
@@ -3747,7 +4175,22 @@ final class PlayerManager: NSObject, ObservableObject {
                 guard !CiliCiliRuntime.hasActivePlayback else { return }
                 guard self.ensurePlaybackAllowed() else { return }
                 self.clearAudioRecoveryIntent()
-                self.player?.playImmediately(atRate: Float(self.rate))
+                if self.isAppleAppPlayerActive, let applePlayer = self.appleAppPlayer {
+                    if applePlayer.playbackState == .stopped {
+                        self.appleAppPlayerConfirmed = false
+                        self.progress = 0
+                        self.lyricProgress = 0
+                    }
+                    applePlayer.play()
+                    self.isBuffering = !self.appleAppPlayerConfirmed
+                    if !self.appleAppPlayerConfirmed {
+                        self.appleAppPlayerStartedAt = Date()
+                    }
+                    self.appleAppPlayerPausedSince = nil
+                    self.startAppleAppPlayerTimer(generation: self.loadGeneration)
+                } else {
+                    self.player?.playImmediately(atRate: Float(self.rate))
+                }
                 self.isPlaying = true
                 self.startListeningSegment()
                 self.updateNowPlaying()
@@ -3761,7 +4204,9 @@ final class PlayerManager: NSObject, ObservableObject {
                 guard !CiliCiliRuntime.hasActivePlayback else { return }
                 self.clearAudioRecoveryIntent()
                 self.isPlaying = false
+                self.isBuffering = false
                 self.stopListeningSegment()
+                self.appleAppPlayer?.pause()
                 self.player?.pause()
                 self.stopAudioSessionWatchdog()
                 self.updateNowPlaying()
