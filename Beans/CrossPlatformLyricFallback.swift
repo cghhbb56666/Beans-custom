@@ -12,8 +12,10 @@ let keyword = "\(strippedVersionName(song.name)) \(song.artists)"
 .trimmingCharacters(in:.whitespacesAndNewlines)
 guard !song.name.trimmingCharacters(in:.whitespaces).isEmpty else { return nil}
 
-// 依次试网易云 / QQ / 酷狗（跳过歌曲本身所在的平台，那边已经没歌词了）。
-if song.source != .netease,
+// 依次试网易云 / QQ / 酷狗（跳过歌曲本身所在的平台）。
+// build81：Apple 等负 id 歌 source 是占位 .netease，此前把网易云
+// 跳过、只剩 QQ/酷狗慢慢试，经常直接暂无歌词。负 id 不跳。
+if song.id < 0 || song.source != .netease,
 let candidates = try? await NetEaseAPI.shared.search(keyword: keyword, limit: 10),
 let match = bestMatch(in: candidates, for: song),
 let raw = try? await NetEaseAPI.shared.lyric(id: match.id),

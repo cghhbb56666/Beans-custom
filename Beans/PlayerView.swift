@@ -5352,7 +5352,7 @@ struct PlayerView: View {
                 apply(LyricParser.parse(raw))
                 LyricsCache.shared.save(lyric: raw, translation: nil, for: cacheKey)
             }
-        } else {
+        } else if song.id > 0 {
             if let (lrc, tlyric, yrc) = try? await NetEaseAPI.shared.lyricWithTranslation(id: song.id) {
                 apply(LyricParser.parse(lrc ?? "", translationRaw: tlyric, wordRaw: yrc, wordFormat: .neteaseYRC))
                 if let lrc, !lrc.isEmpty {

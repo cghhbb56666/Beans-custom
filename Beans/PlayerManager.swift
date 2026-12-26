@@ -1035,7 +1035,7 @@ final class PlayerManager: NSObject, ObservableObject {
         if song.source != .webdav {
             // 看门狗按队列原曲身份守候选取流，候选身份与显示不一致
             // 时也不能失效（build80 候选播不了长时间转圈的根因之一）。
-            scheduleResolveWatchdog(generation: generation, songKey: displaySong.identityKey, seconds: streamSong == nil ? 20 : 14)
+            scheduleResolveWatchdog(generation: generation, songKey: displaySong.identityKey, seconds: streamSong == nil ? 20 : 9)
         }
         pushHistory(displaySong)
         savePersistedPlaybackState()
@@ -1095,7 +1095,9 @@ final class PlayerManager: NSObject, ObservableObject {
             let strictUnlock = shouldLockOfficialOnly(song)
             let quality = (forceKugouStandard && song.source == .kugou) ? .standard : NetworkAudioQuality.officialPreferred
             let thirdPartyQuality = NetworkAudioQuality.thirdPartyPreferred
-            for attempt in 0..<3 {
+            // build81：后台候选只试一轮，失败立刻换下一个候选；
+            // 此前同一候选整链重试 3 遍，是转半天的主因之一。
+            for attempt in 0..<(streamSong == nil ? 3 : 1) {
                 let attemptStartedAt = Date()
                 if attempt > 0 {
                     try? await Task.sleep(nanoseconds: 300_000_000)
@@ -1198,6 +1200,31 @@ final class PlayerManager: NSObject, ObservableObject {
                         BeansLogger.shared.log("QQ 用公开线母带（官方档=\(officialResult?.br ?? "无")）", level: .info)
                     }
                     attemptedQQOfficialBRs = officialResult?.attemptedBRs ?? []
+                    // build81：跨平台候选（Apple 等）QQ 只拿到标准档
+                    // (M500/C400) 不许直接播——用户截图就是转半天落到
+                    // QQ 标准版。先走 QQ 插件通道（插件里是 VIP 登录
+                    // 态，原生凭证没被 vkey 识别时高档全被拒、只剩
+                    // 免费标准档），插件也拿不到再走第三方解析，
+                    // 还不行就换下一个候选，不降音质。
+                    if streamSong != nil, quality != .standard,
+                       let br = qqOfficialBR, br != "RS01", br != "F000", br != "M800" {
+                        BeansLogger.shared.log("QQ 候选只拿到标准档 \(br)，不播，改走插件/解析：\(song.name)", level: .warn)
+                        urlString = nil
+                        qqOfficialBR = nil
+                        PluginPlatformRegistry.storePluginSongItem(
+                            (platformID: "qq", item: .object([
+                                "id": .string(mid),
+                                "title": .string(song.name),
+                                "artists": .array([.object(["name": .string(song.artists)])]),
+                                "album": .object(["name": .string(song.album)]),
+                                "durationMs": .number(song.duration * 1000),
+                                "mediaMid": .string(song.qqMediaMid ?? mid),
+                            ])),
+                            forKey: song.identityKey)
+                        if let pluginURL = await PluginPlatformRegistry.shared.pluginPlaybackURL(for: song) {
+                            urlString = pluginURL.absoluteString
+                        }
+                    }
                     if urlString == nil {
                         (urlString, resolvedThirdParty) = await qqFallback(
                             song: song,
@@ -1213,7 +1240,8 @@ final class PlayerManager: NSObject, ObservableObject {
                         quality: quality,
                         thirdPartyQuality: thirdPartyQuality,
                         enableUnblock: enableUnblock,
-                        strict: strictUnlock
+                        strict: strictUnlock,
+                        rejectStandard: streamSong != nil
                     )
                 } else if song.source == .qishui {
                     // build43：Soda seo 线与汽水官方并行预跑，官方/音源都
@@ -1299,6 +1327,7 @@ final class PlayerManager: NSObject, ObservableObject {
                 }
                 if Task.isCancelled { return }
                 if urlString == nil, resolvedThirdParty == nil,
+                   streamSong == nil,
                    song.source != .netease, song.source != .bilibili,
                    song.source != .webdav,
                    let matched = await matchNetEaseSong(
@@ -1328,6 +1357,12 @@ final class PlayerManager: NSObject, ObservableObject {
                 // 快速失败（多半是瞬时网络问题）才重试，慢失败
                 // 直接走失败收尾自动切下一首，不降音质。
                 if Date().timeIntervalSince(attemptStartedAt) > 12 { break }
+            }
+            // build81：候选解析只拿到 128k 也不播，换下一个候选。
+            if streamSong != nil, let resolved = resolvedThirdParty,
+               resolved.quality == .kb128, thirdPartyQuality != .kb128 {
+                BeansLogger.shared.log("候选解析只拿到 128k，不播换下一家：\(song.name)", level: .warn)
+                resolvedThirdParty = nil
             }
             if let resolved = resolvedThirdParty {
                 let notice = self.thirdPartyVIPNotice(for: song, sourceTitle: resolved.sourceTitle)
@@ -1438,7 +1473,8 @@ final class PlayerManager: NSObject, ObservableObject {
         quality: BeansAudioQuality,
         thirdPartyQuality: ThirdPartyAudioQuality = .current,
         enableUnblock: Bool,
-        strict: Bool = false
+        strict: Bool = false,
+        rejectStandard: Bool = false
     ) async -> (String?, UnblockService.Resolved?) {
         if Task.isCancelled { return (nil, nil) }
         // Apple Music 等插件平台的歌 id 是负数占位（DRM 不能直放）：
@@ -1513,6 +1549,8 @@ final class PlayerManager: NSObject, ObservableObject {
         // 逐档降级：Master 拿不到就试 Hi-Res/无损/极高……直到标准，
         // 不能只跳标准一档（标准也可能无地址而中间档有）。
         for tier in quality.fallbackChain {
+            // build81：跨平台候选不接受标准档，宁可换下一家。
+            if rejectStandard, tier == .standard, quality != .standard { continue }
             let infos = try? await NetEaseAPI.shared.songURLInfo(ids: [song.id], level: tier.level)
             guard let info = infos?[song.id] else { continue }
             if info.freeTrial == true {
@@ -1733,7 +1771,9 @@ final class PlayerManager: NSObject, ObservableObject {
     /// 这样正常账号仍优先使用高音质，兼容部分旧系统或账号返回的不可解码资源。
     @discardableResult
     private func retryKugouAtStandardIfNeeded(error _: Error?) -> Bool {
-        guard let song = playbackSong,
+        // build81：跨平台候选不降标准，失败换下一个候选。
+        guard activeStreamSong == nil,
+              let song = playbackSong,
               song.source == .kugou,
               PlaybackSourcePreference.current != .thirdParty,
               NetworkAudioQuality.officialPreferred != .standard,
@@ -1759,6 +1799,8 @@ final class PlayerManager: NSObject, ObservableObject {
         let attempted = attemptedThirdPartyQualitiesBySong[song.identityKey] ?? []
         guard let thirdPartyQuality = currentQuality.fallbackChain.first(where: {
             !attempted.contains($0.rawValue)
+                && !(activeStreamSong != nil && $0 == .kb128
+                     && NetworkAudioQuality.thirdPartyPreferred != .kb128)
         }) else {
             return false
         }
@@ -1826,7 +1868,11 @@ final class PlayerManager: NSObject, ObservableObject {
         let lowestAttemptedIndex = officialBRs.indices
             .filter { attempted.contains(officialBRs[$0]) }
             .max() ?? -1
-        guard let nextBR = officialBRs.enumerated().first(where: {
+        // build81：跨平台候选不许一路降到 M500/C400 标准档。
+        let allowedBRs = activeStreamSong != nil
+            && NetworkAudioQuality.officialPreferred != .standard
+            ? ["RS01", "F000", "M800"] : officialBRs
+        guard let nextBR = allowedBRs.enumerated().first(where: {
             $0.offset > lowestAttemptedIndex && !attempted.contains($0.element)
         })?.element else {
             return false
@@ -2020,8 +2066,8 @@ final class PlayerManager: NSObject, ObservableObject {
         // 12 秒无声就换下一个候选（同最高音质，不降档）。原曲直放
         // 仍给 Master 30 秒宽限。
         let isBackgroundCandidate = activeStreamSong != nil
-        let loadGraceSeconds: Double = isBackgroundCandidate ? 12 : (isPremiumGear ? 30 : 10)
-        let stallGraceSeconds: Double = isBackgroundCandidate ? 12 : (isPremiumGear ? 30 : 8)
+        let loadGraceSeconds: Double = isBackgroundCandidate ? 9 : (isPremiumGear ? 30 : 10)
+        let stallGraceSeconds: Double = isBackgroundCandidate ? 9 : (isPremiumGear ? 30 : 8)
         itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             guard let self else { return }
             self.performOnMain { [weak self] in
@@ -2376,12 +2422,15 @@ final class PlayerManager: NSObject, ObservableObject {
         }
         guard shouldAutoSkip, queue.count > 1 else { return }
         let failedSongKey = displaySong.identityKey
+        // build81：finalized 记的是候选身份，此前拿它和原曲身份比，
+        // 候选全失败时自动跳下一首永远不触发、卡在原地。
+        let finalizedKey = failedSong.identityKey
         let failedGeneration = loadGeneration
         let workItem = DispatchWorkItem { [weak self] in
             guard let self,
                   self.loadGeneration == failedGeneration,
                   self.currentSong?.identityKey == failedSongKey,
-                  self.finalizedFailureSongKey == failedSongKey else {
+                  self.finalizedFailureSongKey == finalizedKey else {
                 return
             }
             self.failureAutoSkipWorkItem = nil
@@ -2439,7 +2488,7 @@ final class PlayerManager: NSObject, ObservableObject {
         // 要等一整轮才换候选（用户截图正是切 QQ 后卡住）；网易云
         // 官方+jymaster 母带线不降音质且取流最稳，先播它，
         // QQ/酷狗等仍在候选队列里兜底。
-        let priority: [SongSource] = [.netease, .qq, .kugou, .qishui, .bodian, .kuwo, .migu, .bilibili]
+        let priority: [SongSource] = [.netease, .qq, .kugou, .qishui, .bodian, .kuwo, .migu]
         let sources = priority.filter {
             ($0 != song.source || song.id < 0)
                 && !crossPlatformFallbackTriedSources.contains($0.rawValue)
@@ -2469,19 +2518,38 @@ final class PlayerManager: NSObject, ObservableObject {
             // build72：每平台收最多 3 个候选，按平台优先级+匹配
             // 分排序成候选队列。只押一个 QQ 候选时它播不了就要
             // 整轮重搜、逐平台慢慢试，用户看到的就是一直卡住。
+            // build81 照 Coda 竞速：不再等 8 个平台全搜完才播。
+            // 前两家（网易云/QQ）回来且有候选就走；或 2.5 秒内
+            // 已有候选就走，慢平台直接取消。都没候选才等齐。
             let found: [(Int, Int, Song)] = await withTaskGroup(
-                of: [(Int, Int, Song)].self
+                of: (Int, [Song]).self
             ) { group in
                 for (index, source) in sources.enumerated() {
                     group.addTask { [weak self] in
-                        guard let self else { return [] }
-                        let candidates = await self.matchingSongs(song, on: source)
-                        return candidates.enumerated().map { (index, $0.offset, $0.element) }
+                        guard let self else { return (index, []) }
+                        return (index, await self.matchingSongs(song, on: source))
                     }
                 }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    return (-1, [])
+                }
                 var values: [(Int, Int, Song)] = []
-                for await value in group {
-                    values.append(contentsOf: value)
+                var finished = Set<Int>()
+                for await (index, candidates) in group {
+                    if index >= 0 {
+                        finished.insert(index)
+                        values.append(contentsOf: candidates.enumerated().map {
+                            (index, $0.offset, $0.element)
+                        })
+                        if !values.isEmpty, finished.contains(0), finished.contains(1) {
+                            group.cancelAll()
+                            break
+                        }
+                    } else if !values.isEmpty {
+                        group.cancelAll()
+                        break
+                    }
                 }
                 return values
             }
@@ -2575,7 +2643,7 @@ final class PlayerManager: NSObject, ObservableObject {
                 }
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
                 return nil
             }
             for await value in group {
