@@ -1793,26 +1793,48 @@ struct DiscoverView: View {
         pluginRegistry.loadIfNeeded()
         // build48 全插件：首页栏目只来自已装插件的 coda.home@1，
         // 内置栏目已删；没装插件的平台不出现。
-        async let pluginShelves = pluginRegistry.homeShelves()
+        // build77续：逐平台并行拉、哪个先回来先显示。此前等
+        // 全部平台拉完才一次性赋值，一个慢平台（getHomeFeed
+        // 最多等 15 秒）拖住所有卡片，打开软件半天没图没栏。
+        await pluginRegistry.ensureReady()
+        guard !Task.isCancelled else { return }
+        let platformIDs = pluginRegistry.platforms
+            .filter { $0.enabled && $0.pluginID != nil && $0.id != "spotify" }
+            .map(\.id)
         var byPlatform: [String: [HomeDiscoveryShelf]] = [:]
-        for pluginShelf in await pluginShelves {
-            let kind: HomeDiscoveryShelf.Kind = pluginShelf.songs.isEmpty
-                ? .pluginPlaylists(pluginShelf.playlists)
-                : .songs(pluginShelf.songs)
-            byPlatform[pluginShelf.platformID, default: []].append(
-                HomeDiscoveryShelf(title: pluginShelf.title,
-                                   platformID: pluginShelf.platformID,
-                                   platformName: pluginShelf.platformName,
-                                   provider: SearchProvider(
-                                       pluginPlatformID: pluginShelf.platformID),
-                                   kind: kind))
+        await withTaskGroup(
+            of: (String, [PluginPlatformRegistry.PluginHomeShelf]).self
+        ) { group in
+            for platformID in platformIDs {
+                group.addTask { [pluginRegistry] in
+                    (platformID,
+                     await pluginRegistry.homeShelves(onlyPlatformID: platformID))
+                }
+            }
+            for await (platformID, pluginShelves) in group {
+                guard !Task.isCancelled else { continue }
+                byPlatform[platformID] = pluginShelves.map { pluginShelf in
+                    let kind: HomeDiscoveryShelf.Kind = pluginShelf.songs.isEmpty
+                        ? .pluginPlaylists(pluginShelf.playlists)
+                        : .songs(pluginShelf.songs)
+                    return HomeDiscoveryShelf(
+                        title: pluginShelf.title,
+                        platformID: pluginShelf.platformID,
+                        platformName: pluginShelf.platformName,
+                        provider: SearchProvider(
+                            pluginPlatformID: pluginShelf.platformID),
+                        kind: kind)
+                }
+                // 按「平台显示」顺序排平台，平台内按声明顺序；
+                // 没排到的平台放最后。先到的先上屏，顺序不乱。
+                let order = homeCardPlatformIDs
+                let orderedIDs = order.filter { byPlatform[$0] != nil }
+                    + byPlatform.keys.filter { !order.contains($0) }.sorted()
+                homeShelves = orderedIDs.flatMap { byPlatform[$0] ?? [] }
+                    .filter { !$0.isEmpty }
+            }
         }
-        // 按「平台显示」顺序排平台，平台内按上面声明顺序；没排到的平台放最后。
-        let order = homeCardPlatformIDs
-        let orderedIDs = order.filter { byPlatform[$0] != nil }
-            + byPlatform.keys.filter { !order.contains($0) }.sorted()
-        homeShelves = orderedIDs.flatMap { byPlatform[$0] ?? [] }
-            .filter { !$0.isEmpty }
+        guard !Task.isCancelled else { return }
         qqRadioStations = []
         qishuiRadioStations = []
         BeansLogger.shared.log(

@@ -56,6 +56,12 @@ final class PluginPlatformRegistry: ObservableObject {
     /// 开播后预取下一首地址进缓存，切过去直接命中、不用等。
     private var playbackURLCache: [String: (url: URL, at: Date)] = [:]
     private var playbackURLInFlight: [String: Task<URL?, Never>] = [:]
+    /// build77续：等在途取流的人数。切歌/看门狗取消外层任务时，
+    /// 内层取流任务是独立 Task、不会自动停，还在后台逐档试、
+    /// 占插件队列拖慢当前首。没人等了就真取消它；还有人等
+    /// （如预取取消但用户正切到这首）就不取消。
+    private var playbackURLWaiters: [String: Int] = [:]
+    private var playbackURLInFlightToken: [String: UUID] = [:]
     private var manifests: [String: PluginManifest] = [:]
     private var loginMarkers: [String: BeansPluginLoginMarker] = [:]
 
@@ -98,8 +104,14 @@ final class PluginPlatformRegistry: ObservableObject {
         }
         manifests = installed
         rebuildPlatforms()
-        for (id, manifest) in installed where runtimes[id] == nil {
-            await startRuntime(manifest)
+        // build77续：各插件运行时并行启动。此前逐个 await 启动，
+        // 装了八九个插件时 ensureReady 要等它们一个个起完，
+        // 首页栏目和点歌取流全被挡在后面。
+        let toStart = installed.values.filter { runtimes[$0.id] == nil }
+        await withTaskGroup(of: Void.self) { group in
+            for manifest in toStart {
+                group.addTask { await self.startRuntime(manifest) }
+            }
         }
         rebuildPlatforms()
         await restoreSessions()
@@ -666,7 +678,7 @@ final class PluginPlatformRegistry: ObservableObject {
 
     /// 插件取流（playback.audio@1.getAudioSource，最高档优先）。
     /// 插件拿不到时返回 nil，播放器再走原有兜底匹配。
-    func pluginPlaybackURL(for song: Song) async -> URL? {
+    func pluginPlaybackURL(for song: Song, retryAfterCancel: Bool = true) async -> URL? {
         // build76：此前硬拦 Apple Music 插件取流、逼它跨平台
         // 匹配别家同名歌，原生登录态一不通就一路失败跳到酷狗
         // （用户反馈 Apple 直接跳酷狗；Coda 里正常正是走插件
@@ -698,8 +710,15 @@ final class PluginPlatformRegistry: ObservableObject {
            Date().timeIntervalSince(cached.at) < 360 {
             return cached.url
         }
-        if let inFlight = playbackURLInFlight[cacheKey] {
-            return await inFlight.value
+        if let inFlight = playbackURLInFlight[cacheKey], !inFlight.isCancelled {
+            let url = await awaitPlaybackTask(inFlight, cacheKey: cacheKey)
+            // 在途任务被别人取消了、自己没被取消：重新取一次，
+            // 别把取消误报成这首歌播不了、跳跨平台标准音质。
+            if url == nil, inFlight.isCancelled, retryAfterCancel,
+               !Task.isCancelled {
+                return await pluginPlaybackURL(for: song, retryAfterCancel: false)
+            }
+            return url
         }
         let savedCredentials = account(for: platform.id)?.credentials
         let canRestore = hasAuth(platform, "restoreSession")
@@ -727,8 +746,11 @@ final class PluginPlatformRegistry: ObservableObject {
             var usedLevel = levels[0]
             var didRestore = false
             for (index, level) in levels.enumerated() {
+                if Task.isCancelled { break }
                 usedLevel = level
-                result = await attempt(level, timeout: index == 0 ? 20 : 12)
+                // 首档最多等 15 秒（此前 20 秒正好撞上播放器
+                // 20 秒看门狗，转圈到头被取消跳跨平台）。
+                result = await attempt(level, timeout: index == 0 ? 15 : 10)
                 if result.url != nil { break }
                 // 超时/取消说明插件本身卡住，再逐档试只会更久转圈。
                 if result.error?.code == "timeout" || result.error?.code == "cancelled" {
@@ -752,7 +774,7 @@ final class PluginPlatformRegistry: ObservableObject {
                             member: "restoreSession",
                             [.object(savedCredentials.mapValues { .string($0) })],
                             timeout: 8)
-                        result = await attempt(level, timeout: 12)
+                        result = await attempt(level, timeout: 10)
                         if result.url != nil { break }
                         if result.error?.code == "timeout" { break }
                     }
@@ -772,10 +794,57 @@ final class PluginPlatformRegistry: ObservableObject {
             }
             return url
         }
+        let token = UUID()
         playbackURLInFlight[cacheKey] = task
-        let url = await task.value
-        playbackURLInFlight.removeValue(forKey: cacheKey)
+        playbackURLInFlightToken[cacheKey] = token
+        let url = await awaitPlaybackTask(task, cacheKey: cacheKey)
+        if playbackURLInFlightToken[cacheKey] == token {
+            playbackURLInFlight.removeValue(forKey: cacheKey)
+            playbackURLInFlightToken.removeValue(forKey: cacheKey)
+        }
+        if url == nil, task.isCancelled, retryAfterCancel,
+           !Task.isCancelled {
+            return await pluginPlaybackURL(for: song, retryAfterCancel: false)
+        }
         return url
+    }
+
+    /// 等在途取流；等待者被取消（切歌/看门狗/预取作废）且没
+    /// 别人再等这首时，把内层取流任务一并取消，不让它在后台
+    /// 继续逐档试、占插件队列。还有等待者则不动它。
+    private func awaitPlaybackTask(
+        _ task: Task<URL?, Never>, cacheKey: String
+    ) async -> URL? {
+        playbackURLWaiters[cacheKey, default: 0] += 1
+        // 计数只在 MainActor 上增减，flag 保证每个等待者只减一次：
+        // 取消先到就由取消处理减、减到 0 真取消内层任务；正常
+        // 返回先到就由返回路径减，迟到的取消处理直接跳过。
+        let counted = PlaybackWaiterFlag()
+        let url = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                guard let self, !counted.done else { return }
+                counted.done = true
+                self.playbackURLWaiters[cacheKey, default: 1] -= 1
+                if (self.playbackURLWaiters[cacheKey] ?? 0) <= 0 {
+                    self.playbackURLWaiters.removeValue(forKey: cacheKey)
+                    task.cancel()
+                }
+            }
+        }
+        if !counted.done {
+            counted.done = true
+            playbackURLWaiters[cacheKey, default: 1] -= 1
+            if (playbackURLWaiters[cacheKey] ?? 0) <= 0 {
+                playbackURLWaiters.removeValue(forKey: cacheKey)
+            }
+        }
+        return url
+    }
+
+    private final class PlaybackWaiterFlag {
+        var done = false
     }
 
     /// build68：播放失败时清掉该歌缓存地址，下次重取新地址，
