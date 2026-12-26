@@ -269,7 +269,29 @@ struct DiscoverView: View {
             UserDefaults.standard.stringArray(
                 forKey: "beans.aggregateRoaming.disabledIDs") ?? []))
         // build57：每日推荐磁盘缓存，冷启动点开秒进，后台再刷新。
-        _platformDailyCache = State(initialValue: PlatformDailyDiskCache.load())
+        let dailyCache = PlatformDailyDiskCache.load()
+        _platformDailyCache = State(initialValue: dailyCache)
+        // build79：大卡封面冷开先用上次存的地址上图，不等现拉
+        // 9 个平台歌单；缓存里没有的平台拿今日每日缓存的封面补。
+        var cardCovers = PlatformCardCoverCache.load()
+        let cardKeyByID = [
+            "netease": "网易云", "qq": "QQ音乐", "kugou": "酷狗",
+            "qishui": "汽水", "bodian": "波点", "kuwo": "酷我",
+            "bilibili": "哔哩哔哩", "migu": "咪咕",
+            "applemusic": "Apple Music",
+        ]
+        for (platformID, songs) in dailyCache {
+            var seen = Set<String>()
+            let urls = songs.compactMap(\.coverURL)
+                .filter { seen.insert($0.absoluteString).inserted }
+            guard !urls.isEmpty else { continue }
+            if cardCovers[platformID] == nil { cardCovers[platformID] = urls }
+            if let cardKey = cardKeyByID[platformID],
+               cardCovers[cardKey] == nil {
+                cardCovers[cardKey] = urls
+            }
+        }
+        _platformCardCovers = State(initialValue: cardCovers)
         _aggregateRoamingSourceByID = State(initialValue:
             UserDefaults.standard.dictionary(
                 forKey: "beans.aggregateRoaming.sourceByID") as? [String: String] ?? [:])
@@ -1597,6 +1619,11 @@ struct DiscoverView: View {
         }
         .task(id: homeShelvesTaskID) { await loadPlatformCardCovers() }
         .task(id: "daily-prefetch-" + homeShelvesTaskID) {
+            // build79：每日预拉延后 3 秒。冷开时它和大卡封面、
+            // 首页栏目同时抢网络，首屏图反而慢；每日有磁盘缓存
+            // 点开秒进，3 秒内点开走缓存/现拉，不受影响。
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
             await prefetchPlatformDaily()
         }
     }
@@ -2854,63 +2881,82 @@ struct DiscoverView: View {
         let qqLoggedIn = QQMusicAuth.shared.isLoggedIn
         let kugouLoggedIn = KugouMusicAuth.shared.isLoggedIn
         let qishuiLoggedIn = qishuiAPI.isLoggedIn
-        async let netease = roamingBucket {
-            neteaseLoggedIn ? ((try? await NetEaseAPI.shared.dailyRecommend()) ?? []) : []
-        }
-        async let qq = roamingBucket {
-            qqLoggedIn ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 10)) ?? []) : []
-        }
-        async let kugou = roamingBucket {
-            kugouLoggedIn ? await loadKugouDailySongs(limit: 10) : []
-        }
-        async let qishui = roamingBucket {
-            qishuiLoggedIn ? ((try? await qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
-        }
-        async let bodian = roamingBucket {
-            (try? await bodianAPI.dailySongs(limit: 10)) ?? []
-        }
-        async let kuwo = roamingBucket {
-            (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: "热门", limit: 10)) ?? []
-        }
-        async let bilibili = roamingBucket {
-            (try? await BilibiliAPI.shared.recommendedSongs(limit: 10)) ?? []
-        }
-        async let apple = roamingBucket {
-            await PluginPlatformRegistry.shared.recommendedSongs(platformID: "applemusic")
-        }
-        // 咪咕此前不在封面预载里，卡片只能靠栏目首歌封面，
-        // 栏目没拉到就纯色没图（2026-12-21 用户反馈）。
-        async let migu = roamingBucket {
-            (try? await AdditionalCatalogSearchAPI.searchMigu(keyword: "热门", limit: 10)) ?? []
-        }
-        // 中文名与插件 id 双键存：大卡按中文名取，插件补拉按 id 判断，
-        // 两边对不上时汽水等平台封面永远上不了卡（2026-12-21）。
-        let fetched: [(String, [Song])] = [
-            ("网易云", await netease), ("netease", await netease),
-            ("QQ音乐", await qq), ("qq", await qq),
-            ("酷狗", await kugou), ("kugou", await kugou),
-            ("汽水", await qishui), ("qishui", await qishui),
-            ("波点", await bodian), ("bodian", await bodian),
-            ("酷我", await kuwo), ("kuwo", await kuwo),
-            ("哔哩哔哩", await bilibili), ("bilibili", await bilibili),
-            ("Apple Music", await apple),
-            ("applemusic", await apple), ("migu", await migu),
-            ("咪咕", await migu), ("咪咕音乐", await migu),
-        ]
+        // build79：逐平台并行拉、哪个先回来哪个先上图。此前 9 个
+        // 平台 async let 全 await 完才一次性赋值，最慢的平台
+        // （5 秒超时）拖住所有大卡，打开软件整排纯色等图。
+        // 中文名与插件 id 双键存：大卡按中文名取，插件补拉按 id
+        // 判断，两边对不上时汽水等平台封面永远上不了卡（2026-12-21）。
         var covers: [String: [URL]] = [:]
-        for (platform, songs) in fetched {
-            var seen = Set<String>()
-            let urls = songs.compactMap(\.coverURL).filter { seen.insert($0.absoluteString).inserted }
-            if !urls.isEmpty { covers[platform] = urls }
+        await withTaskGroup(of: ([String], [Song]).self) { group in
+            group.addTask {
+                (["网易云", "netease"], await self.roamingBucket {
+                    neteaseLoggedIn ? ((try? await NetEaseAPI.shared.dailyRecommend()) ?? []) : []
+                })
+            }
+            group.addTask {
+                (["QQ音乐", "qq"], await self.roamingBucket {
+                    qqLoggedIn ? ((try? await QQMusicAPI.shared.recommendSongs(limit: 10)) ?? []) : []
+                })
+            }
+            group.addTask {
+                (["酷狗", "kugou"], await self.roamingBucket {
+                    kugouLoggedIn ? await self.loadKugouDailySongs(limit: 10) : []
+                })
+            }
+            group.addTask {
+                (["汽水", "qishui"], await self.roamingBucket {
+                    qishuiLoggedIn ? ((try? await self.qishuiAPI.feedSongs(scene: .defaultRecommendation)) ?? []) : []
+                })
+            }
+            group.addTask {
+                (["波点", "bodian"], await self.roamingBucket {
+                    (try? await self.bodianAPI.dailySongs(limit: 10)) ?? []
+                })
+            }
+            group.addTask {
+                (["酷我", "kuwo"], await self.roamingBucket {
+                    (try? await AdditionalCatalogSearchAPI.searchKuwo(keyword: "热门", limit: 10)) ?? []
+                })
+            }
+            group.addTask {
+                (["哔哩哔哩", "bilibili"], await self.roamingBucket {
+                    (try? await BilibiliAPI.shared.recommendedSongs(limit: 10)) ?? []
+                })
+            }
+            group.addTask {
+                (["Apple Music", "applemusic"], await self.roamingBucket {
+                    await PluginPlatformRegistry.shared.recommendedSongs(platformID: "applemusic")
+                })
+            }
+            // 咪咕此前不在封面预载里，卡片只能靠栏目首歌封面，
+            // 栏目没拉到就纯色没图（2026-12-21 用户反馈）。
+            group.addTask {
+                (["咪咕", "咪咕音乐", "migu"], await self.roamingBucket {
+                    (try? await AdditionalCatalogSearchAPI.searchMigu(keyword: "热门", limit: 10)) ?? []
+                })
+            }
+            for await (keys, songs) in group {
+                var seen = Set<String>()
+                let urls = songs.compactMap(\.coverURL)
+                    .filter { seen.insert($0.absoluteString).inserted }
+                guard !urls.isEmpty else { continue }
+                // 合并而不是整表替换：重拉时先保留已有封面，
+                // 避免卡片闪回纯色；拉到就存盘，下次冷开直接用。
+                for key in keys {
+                    covers[key] = urls
+                    platformCardCovers[key] = urls
+                }
+                PlatformCardCoverCache.save(platformCardCovers)
+            }
         }
-        // 合并而不是整表替换：重拉时先保留已有封面，避免卡片闪回纯色。
-        for (key, urls) in covers { platformCardCovers[key] = urls }
         // 其它新装插件平台：用它自己的漫游/推荐歌封面，
         // 按平台 id 存，卡片直接按 id 取，不靠平台名对齐。
         // 逐个补、补到就上图，不挡已拉到的封面。
+        // build79：判断用本次拉到的 covers 不用 platformCardCovers，
+        // 冷开种子缓存让后者一开始就非空，插件平台封面会永远不刷新。
         for platform in pluginRegistry.platforms
         where platform.enabled && platform.pluginID != nil
-            && platformCardCovers[platform.id] == nil {
+            && covers[platform.id] == nil {
             let songs = await roamingBucket {
                 await PluginPlatformRegistry.shared.roamingSongs(platformID: platform.id)
             }
@@ -2931,6 +2977,7 @@ struct DiscoverView: View {
                     covers[cardKey] = urls
                     platformCardCovers[cardKey] = urls
                 }
+                PlatformCardCoverCache.save(platformCardCovers)
             }
         }
         BeansLogger.shared.log(

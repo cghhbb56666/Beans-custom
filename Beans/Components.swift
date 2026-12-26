@@ -1316,8 +1316,11 @@ final class BeansCoverImageStore {
     // build77：此前串行队列，打开首页几十张封面排队读磁盘，
     // 每存一张还全目录扫描清理（trim），图一张一张慢慢出。
     // 改并发队列，清理限频到一分钟一次。
+    // build79：qos 从 utility 提到 userInitiated。冷开首屏几十张
+    // 封面排队读磁盘解码，utility 在插件启动/栏目拉取时被系统
+    // 压到后面，图一张张慢慢出；这是用户正盯着看的图。
     private static let diskQueue = DispatchQueue(
-        label: "com.beans.music.cover-image-cache", qos: .utility,
+        label: "com.beans.music.cover-image-cache", qos: .userInitiated,
         attributes: .concurrent)
     private static let trimLock = NSLock()
     private static var lastTrimAt = Date.distantPast

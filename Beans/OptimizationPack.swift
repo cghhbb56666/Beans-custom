@@ -143,6 +143,39 @@ enum PlatformDailyDiskCache {
     }
 }
 
+/// 首页大卡封面地址的磁盘缓存（build79）：此前大卡封面只存内存，
+/// 每次冷开都要现拉 9 个平台的歌单才知道封面地址，拉到之前
+/// 整排大卡纯色、图一张张慢慢出（用户反馈打开软件图片加载
+/// 太慢）。封面只是卡面图，旧一天也无妨，不按天过期；冷开先用
+/// 上次的地址上图（图片本体走封面磁盘缓存），后台再刷新。
+enum PlatformCardCoverCache {
+    private static var fileURL: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("beans-platform-card-covers.json")
+    }
+
+    static func load() -> [String: [URL]] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let raw = try? JSONDecoder().decode(
+                [String: [String]].self, from: data) else { return [:] }
+        return raw.compactMapValues { strings in
+            let urls = strings.compactMap(URL.init(string:))
+            return urls.isEmpty ? nil : urls
+        }
+    }
+
+    static func save(_ covers: [String: [URL]]) {
+        // 大卡只取前两张，每平台存 4 张足够，文件保持小。
+        let raw = covers.compactMapValues { urls -> [String]? in
+            let strings = urls.prefix(4).map(\.absoluteString)
+            return strings.isEmpty ? nil : Array(strings)
+        }
+        guard !raw.isEmpty,
+              let data = try? JSONEncoder().encode(raw) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+}
+
 /// 缓存管理：统计已知缓存目录大小，超上限时按最旧优先自动清理，
 /// 也可以在设置里手动清理。不碰 Documents（下载的歌、插件本体）和
 /// Application Support（登录态），只清可再生缓存。
