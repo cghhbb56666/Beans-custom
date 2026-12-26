@@ -249,6 +249,13 @@ final class PlayerManager: NSObject, ObservableObject {
     /// build72：一次匹配收集到的剩余候选（按平台优先级排好）。
     /// 第一个候选播不了直接换下一个，不再整轮重搜各平台。
     private var crossPlatformFallbackPendingCandidates: [Song] = []
+    /// build80（照 Coda）：队列/显示永远是原曲（如 Apple Music 的歌），
+    /// 跨平台匹配到的候选只作后台音频源，不写回队列、不换显示。
+    /// 此前 queue[currentIndex]=候选，显示歌名/封面/队列全被换掉，
+    /// 候选播不了时失败收尾还按候选身份走、容易误跳队列下一首。
+    private(set) var activeStreamSong: Song?
+    /// 实际取流/重试用的歌：有后台候选时是候选，否则是队列原曲。
+    var playbackSong: Song? { activeStreamSong ?? currentSong }
 
     static var storedListeningDuration: TimeInterval {
         max(0, UserDefaults.standard.double(forKey: listeningDurationKey))
@@ -960,10 +967,15 @@ final class PlayerManager: NSObject, ObservableObject {
     private func loadCurrent(
         resumeAt: Double? = nil,
         forceKugouStandard: Bool = false,
-        autoplay: Bool = true
+        autoplay: Bool = true,
+        streamSong: Song? = nil
     ) {
         guard ensurePlaybackAllowed() else { return }
-        guard let song = currentSong else { return }
+        guard let displaySong = currentSong else { return }
+        // build80：song 是实际取流的歌（后台候选或原曲本身），
+        // displaySong 是队列原曲，显示/历史/持久化都用它。
+        let song = streamSong ?? displaySong
+        activeStreamSong = streamSong
         // build66：先取消上一首的取流任务再开新解析，旧请求不再
         // 占用插件串行队列和网络，切到哪首就只解析哪首。
         loadTask?.cancel()
@@ -1007,13 +1019,13 @@ final class PlayerManager: NSObject, ObservableObject {
         stopListeningSegment()
         flushListeningDuration()
         resetListeningProgress()
-        let initialProgress = max(0, min(resumeAt ?? 0, max(song.duration, 0)))
+        let initialProgress = max(0, min(resumeAt ?? 0, max(displaySong.duration, 0)))
         // 切歌时同时解除旧 item，避免旧音频在新播放器建立期间残留输出。
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
         webDAVAudioLease = nil
-        duration = song.duration
+        duration = displaySong.duration
         progress = initialProgress
         lyricProgress = initialProgress
         isPlaying = false
@@ -1021,9 +1033,11 @@ final class PlayerManager: NSObject, ObservableObject {
         loadFailed = false
         loadStartedAt = Date()
         if song.source != .webdav {
-            scheduleResolveWatchdog(generation: generation, songKey: song.identityKey)
+            // 看门狗按队列原曲身份守候选取流，候选身份与显示不一致
+            // 时也不能失效（build80 候选播不了长时间转圈的根因之一）。
+            scheduleResolveWatchdog(generation: generation, songKey: displaySong.identityKey, seconds: streamSong == nil ? 20 : 14)
         }
-        pushHistory(song)
+        pushHistory(displaySong)
         savePersistedPlaybackState()
         if song.source == .webdav {
             webDAVLoadTask = Task { @MainActor [weak self] in
@@ -1058,10 +1072,10 @@ final class PlayerManager: NSObject, ObservableObject {
             // 播放能力（FairPlay），先等它超时/失败才匹配，
             // 就是用户说的卡、还一路跳别家。Coda 也是直接
             // 跨平台匹配同名歌留在软件里播。
-            if song.id < 0, song.source != .bilibili, song.source != .webdav {
+            if streamSong == nil, song.id < 0, song.source != .bilibili, song.source != .webdav {
                 let started = await MainActor.run { () -> Bool in
                     guard generation == self.loadGeneration,
-                          self.currentSong?.identityKey == song.identityKey,
+                          self.currentSong?.identityKey == displaySong.identityKey,
                           self.crossPlatformFallbackPendingCandidates.isEmpty,
                           self.crossPlatformFallbackInFlightSongKey == nil else { return false }
                     return self.attemptCrossPlatformFallbackIfNeeded(
@@ -1719,20 +1733,20 @@ final class PlayerManager: NSObject, ObservableObject {
     /// 这样正常账号仍优先使用高音质，兼容部分旧系统或账号返回的不可解码资源。
     @discardableResult
     private func retryKugouAtStandardIfNeeded(error _: Error?) -> Bool {
-        guard let song = currentSong,
+        guard let song = playbackSong,
               song.source == .kugou,
               PlaybackSourcePreference.current != .thirdParty,
               NetworkAudioQuality.officialPreferred != .standard,
               kugouStandardFallbackSongKey != song.identityKey else { return false }
         kugouStandardFallbackSongKey = song.identityKey
         let resume = progress
-        loadCurrent(resumeAt: resume, forceKugouStandard: true)
+        loadCurrent(resumeAt: resume, forceKugouStandard: true, streamSong: activeStreamSong)
         return true
     }
 
     @discardableResult
     private func retryThirdPartyIfNeeded(excludingHost: String? = nil) -> Bool {
-        guard let song = currentSong,
+        guard let song = playbackSong,
               externalSourcesEnabled else { return false }
         if playbackRecoveryInFlightSongKey == song.identityKey {
             return true
@@ -1768,7 +1782,7 @@ final class PlayerManager: NSObject, ObservableObject {
             )
             await MainActor.run {
                 guard generation == self.loadGeneration,
-                      self.currentSong?.identityKey == song.identityKey else {
+                      self.playbackSong?.identityKey == song.identityKey else {
                     if self.playbackRecoveryInFlightSongKey == song.identityKey {
                         self.playbackRecoveryInFlightSongKey = nil
                     }
@@ -1795,7 +1809,7 @@ final class PlayerManager: NSObject, ObservableObject {
 
     @discardableResult
     private func retryQQOfficialIfNeeded() -> Bool {
-        guard let song = currentSong,
+        guard let song = playbackSong,
               song.source == .qq,
               PlaybackSourcePreference.current != .thirdParty,
               let qqMid = song.qqMid,
@@ -1829,7 +1843,7 @@ final class PlayerManager: NSObject, ObservableObject {
             )
             await MainActor.run {
                 guard generation == self.loadGeneration,
-                      self.currentSong?.identityKey == song.identityKey else {
+                      self.playbackSong?.identityKey == song.identityKey else {
                     if self.playbackRecoveryInFlightSongKey == song.identityKey {
                         self.playbackRecoveryInFlightSongKey = nil
                     }
@@ -1854,7 +1868,7 @@ final class PlayerManager: NSObject, ObservableObject {
 
     @discardableResult
     private func fallbackQQToThirdPartyIfNeeded() -> Bool {
-        guard let song = currentSong,
+        guard let song = playbackSong,
               song.source == .qq,
               let qqMid = song.qqMid,
               !qqMid.isEmpty,
@@ -1880,7 +1894,7 @@ final class PlayerManager: NSObject, ObservableObject {
             )
             await MainActor.run {
                 guard generation == self.loadGeneration,
-                      self.currentSong?.identityKey == song.identityKey else {
+                      self.playbackSong?.identityKey == song.identityKey else {
                     if self.playbackRecoveryInFlightSongKey == song.identityKey {
                         self.playbackRecoveryInFlightSongKey = nil
                     }
@@ -1914,7 +1928,8 @@ final class PlayerManager: NSObject, ObservableObject {
         qqOfficialBR: String? = nil,
         attemptedQQOfficialBRs: [String] = []
     ) {
-        guard ensurePlaybackAllowed(), let loadedSong = currentSong else { return }
+        guard ensurePlaybackAllowed(), let loadedSong = playbackSong,
+              currentSong != nil else { return }
         // 已拿到地址建好播放器，取流看门狗完成使命；后续卡顿由
         // 播放器自己的 stall/load 看门狗管。
         resolveWatchdogWorkItem?.cancel()
@@ -1924,14 +1939,14 @@ final class PlayerManager: NSObject, ObservableObject {
             activeThirdPartyQuality = quality
             activeQQOfficialBR = nil
             activePlaybackSourceLabel = beansLocalized("第三方解析", "Parser")
-            if let songKey = currentSong?.identityKey {
+            if let songKey = playbackSong?.identityKey {
                 attemptedThirdPartyQualitiesBySong[songKey, default: []].insert(quality.rawValue)
             }
         } else {
             activeThirdPartyQuality = nil
             activeQQOfficialBR = qqOfficialBR
             activePlaybackSourceLabel = Self.playbackSourceName(for: loadedSong.source)
-            if let songKey = currentSong?.identityKey, !attemptedQQOfficialBRs.isEmpty {
+            if let songKey = playbackSong?.identityKey, !attemptedQQOfficialBRs.isEmpty {
                 attemptedQQOfficialBRsBySong[songKey, default: []].formUnion(attemptedQQOfficialBRs)
             }
         }
@@ -2001,14 +2016,18 @@ final class PlayerManager: NSObject, ObservableObject {
             || (isThirdParty
                 ? [.master, .atmosPlus, .atmos, .hires, .flac24bit].contains(thirdPartyQuality ?? .kb320)
                 : [.master, .hires, .lossless].contains(NetworkAudioQuality.officialPreferred))
-        let loadGraceSeconds: Double = isPremiumGear ? 30 : 10
-        let stallGraceSeconds: Double = isPremiumGear ? 30 : 8
+        // build80：后台候选地址打不开时别等满 30 秒——候选还有备选，
+        // 12 秒无声就换下一个候选（同最高音质，不降档）。原曲直放
+        // 仍给 Master 30 秒宽限。
+        let isBackgroundCandidate = activeStreamSong != nil
+        let loadGraceSeconds: Double = isBackgroundCandidate ? 12 : (isPremiumGear ? 30 : 10)
+        let stallGraceSeconds: Double = isBackgroundCandidate ? 12 : (isPremiumGear ? 30 : 8)
         itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             guard let self else { return }
             self.performOnMain { [weak self] in
                 guard let self,
                       self.player === player,
-                      self.currentSong?.identityKey == loadedSong.identityKey else { return }
+                      self.playbackSong?.identityKey == loadedSong.identityKey else { return }
                 if item.status == .readyToPlay { return }
                 guard item.status == .failed else { return }
                 if self.retryBilibiliIfNeeded(failedURL: url) { return }
@@ -2066,7 +2085,7 @@ final class PlayerManager: NSObject, ObservableObject {
                               let item,
                               self.player === player,
                               player.currentItem === item,
-                              self.currentSong?.identityKey == loadedSong.identityKey,
+                              self.playbackSong?.identityKey == loadedSong.identityKey,
                               player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
                               !self.playbackConfirmed else { return }
                         if self.retryBilibiliIfNeeded(failedURL: url) { return }
@@ -2134,7 +2153,7 @@ final class PlayerManager: NSObject, ObservableObject {
                   let item,
                   self.player === player,
                   player.currentItem === item,
-                  self.currentSong?.identityKey == loadedSong.identityKey,
+                  self.playbackSong?.identityKey == loadedSong.identityKey,
                   self.isPlaying,
                   !self.playbackConfirmed,
                   self.progress <= resumeAt + 0.5,
@@ -2215,7 +2234,7 @@ final class PlayerManager: NSObject, ObservableObject {
         failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self,
                   self.player?.currentItem === item,
-                  self.currentSong?.identityKey == loadedSong.identityKey else { return }
+                  self.playbackSong?.identityKey == loadedSong.identityKey else { return }
             if self.retryBilibiliIfNeeded(failedURL: url) { return }
             if !isThirdParty && self.retryQQOfficialIfNeeded() { return }
             if !isThirdParty && self.fallbackQQToThirdPartyIfNeeded() { return }
@@ -2239,7 +2258,7 @@ final class PlayerManager: NSObject, ObservableObject {
         DispatchQueue.main.async { [weak self, weak failedPlayer] in
             guard let self, self.loadGeneration == generation,
                   self.player === failedPlayer,
-                  self.currentSong?.identityKey == song.identityKey else { return }
+                  self.playbackSong?.identityKey == song.identityKey else { return }
             self.bilibiliRetryScheduled = false
             guard !self.bilibiliPlaybackAlternatives.isEmpty else { return }
             let next = self.bilibiliPlaybackAlternatives.removeFirst()
@@ -2265,7 +2284,7 @@ final class PlayerManager: NSObject, ObservableObject {
     /// nil 且在缓冲）就判定这条取流链卡死，取消它并走失败收尾
     /// （跨平台同名歌最高音质 → 自动下一首）。跨平台匹配阶段
     /// 超时则不再叠一层跨平台，直接跳下一首，避免层层等待。
-    private func scheduleResolveWatchdog(generation: Int, songKey: String) {
+    private func scheduleResolveWatchdog(generation: Int, songKey: String, seconds: Double = 20) {
         resolveWatchdogWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self,
@@ -2275,7 +2294,7 @@ final class PlayerManager: NSObject, ObservableObject {
                   self.isBuffering,
                   let song = self.currentSong else { return }
             BeansLogger.shared.log(
-                "取流超时 20 秒，取消并换源/跳过：\(song.name)｜平台=\(song.source.rawValue)",
+                "取流超时 \(Int(seconds)) 秒，取消并换源/跳过：\(song.name)｜候选平台=\(self.playbackSong?.source.rawValue ?? song.source.rawValue)",
                 level: .warn)
             self.loadTask?.cancel()
             self.loadTask = nil
@@ -2285,13 +2304,13 @@ final class PlayerManager: NSObject, ObservableObject {
                 self.crossPlatformFallbackInFlightSongKey = nil
             }
             self.finishUnrecoverablePlaybackFailure(
-                song: song,
+                song: self.playbackSong ?? song,
                 reason: "取流超时",
                 allowCrossPlatformFallback: !inCrossPlatformMatching
             )
         }
         resolveWatchdogWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: workItem)
     }
 
     private func finishUnrecoverablePlaybackFailure(
@@ -2306,7 +2325,9 @@ final class PlayerManager: NSObject, ObservableObject {
             }
         }
         guard let failedSong = song,
-              currentSong?.identityKey == failedSong.identityKey,
+              let displaySong = currentSong,
+              (displaySong.identityKey == failedSong.identityKey
+                || activeStreamSong?.identityKey == failedSong.identityKey),
               finalizedFailureSongKey != failedSong.identityKey else {
             loadFailed = true
             isBuffering = false
@@ -2316,7 +2337,7 @@ final class PlayerManager: NSObject, ObservableObject {
             return
         }
         if allowCrossPlatformFallback,
-           attemptCrossPlatformFallbackIfNeeded(for: failedSong, reason: reason) {
+           attemptCrossPlatformFallbackIfNeeded(for: displaySong, failedStreamSong: failedSong, reason: reason) {
             loadFailed = false
             isBuffering = true
             isPlaying = false
@@ -2331,7 +2352,7 @@ final class PlayerManager: NSObject, ObservableObject {
         resolveWatchdogWorkItem = nil
         stopListeningSegment()
         stopAudioSessionWatchdog()
-        BeansLogger.shared.log("播放失败收尾：\(failedSong.name)｜平台=\(failedSong.source.rawValue)｜原因=\(reason)｜来源模式=\(PlaybackSourcePreference.current.rawValue)", level: .warn)
+        BeansLogger.shared.log("播放失败收尾：\(displaySong.name)｜候选=\(failedSong.source.rawValue) \(failedSong.name)｜原因=\(reason)｜来源模式=\(PlaybackSourcePreference.current.rawValue)", level: .warn)
         finalizedFailureSongKey = failedSong.identityKey
         let shouldAutoSkip = defaults.object(forKey: autoSkipOnFailureKey) as? Bool ?? true
         let failureMessage: String
@@ -2354,7 +2375,7 @@ final class PlayerManager: NSObject, ObservableObject {
             }
         }
         guard shouldAutoSkip, queue.count > 1 else { return }
-        let failedSongKey = failedSong.identityKey
+        let failedSongKey = displaySong.identityKey
         let failedGeneration = loadGeneration
         let workItem = DispatchWorkItem { [weak self] in
             guard let self,
@@ -2374,7 +2395,9 @@ final class PlayerManager: NSObject, ObservableObject {
     /// 当前平台播放失败时，匹配其它目录平台的同一录音并重新走完整播放链。
     /// 这样会优先遵循用户的官方/第三方播放来源设置；只接受标题、歌手和时长均匹配的结果，避免播放到翻唱或不同版本。
     @discardableResult
-    private func attemptCrossPlatformFallbackIfNeeded(for song: Song, reason: String) -> Bool {
+    private func attemptCrossPlatformFallbackIfNeeded(for song: Song, failedStreamSong: Song? = nil, reason: String) -> Bool {
+        // song 永远是队列原曲（显示歌）；failedStreamSong 是刚播不了的
+        // 后台候选（首次匹配时为 nil 或原曲本身）。
         // General Bilibili videos are not music catalog recordings; searching
         // other platforms by a video's title/UP name can play unrelated content.
         guard song.source != .bilibili, song.source != .webdav else { return false }
@@ -2388,11 +2411,10 @@ final class PlayerManager: NSObject, ObservableObject {
            queue.indices.contains(currentIndex) {
             let replacement = crossPlatformFallbackPendingCandidates.removeFirst()
             crossPlatformFallbackTriedSources.insert(replacement.source.rawValue)
-            queue[currentIndex] = replacement
             BeansLogger.shared.log(
-                "跨平台候选切换：\(song.name) -> \(replacement.source.rawValue) \(replacement.name)（剩\(crossPlatformFallbackPendingCandidates.count)个候选）",
+                "跨平台候选切换（后台）：\(song.name) -> \(replacement.source.rawValue) \(replacement.name)（剩\(crossPlatformFallbackPendingCandidates.count)个候选，队列/显示不变）",
                 level: .info)
-            loadCurrent(resumeAt: progress)
+            loadCurrent(resumeAt: progress, streamSong: replacement)
             return true
         }
 
@@ -2401,6 +2423,11 @@ final class PlayerManager: NSObject, ObservableObject {
             // build75：负 id（Apple 等）source 是占位的 .netease，
             // 不能把网易云标成已试，否则最可靠的候选平台被排除。
             crossPlatformFallbackTriedSources = song.id < 0 ? [] : [song.source.rawValue]
+            if let failedStreamSong, failedStreamSong.identityKey != song.identityKey {
+                crossPlatformFallbackTriedSources.insert(failedStreamSong.source.rawValue)
+            }
+        } else if let failedStreamSong {
+            crossPlatformFallbackTriedSources.insert(failedStreamSong.source.rawValue)
         } else {
             crossPlatformFallbackTriedSources.insert(song.source.rawValue)
         }
@@ -2489,14 +2516,13 @@ final class PlayerManager: NSObject, ObservableObject {
                     return
                 }
                 self.crossPlatformFallbackPendingCandidates = pending
-                self.queue[self.currentIndex] = replacement
                 self.crossPlatformFallbackTriedSources.insert(replacement.source.rawValue)
                 BeansLogger.shared.log(
-                    "跨平台候选：\(song.name) -> \(replacement.source.rawValue) \(replacement.name)（备选\(pending.count)个）",
+                    "跨平台候选（后台）：\(song.name) -> \(replacement.source.rawValue) \(replacement.name)（备选\(pending.count)个，队列/显示不变）",
                     level: .info)
-                // 不能只将候选曲目交给第三方解析：当用户选择官方播放，或其他平台
-                // 本身可正常返回地址时，也应能完成兜底播放。
-                self.loadCurrent(resumeAt: resume)
+                // build80 照 Coda：候选只供音频流，队列原曲不换；
+                // 候选播不了由失败收尾换下一个候选，不跳队列。
+                self.loadCurrent(resumeAt: resume, streamSong: replacement)
             }
         }
         return true
@@ -2639,6 +2665,7 @@ final class PlayerManager: NSObject, ObservableObject {
     }
 
     private func resetCrossPlatformFallbackState() {
+        activeStreamSong = nil
         crossPlatformFallbackOriginKey = nil
         crossPlatformFallbackTriedSources.removeAll()
         crossPlatformFallbackInFlightSongKey = nil
