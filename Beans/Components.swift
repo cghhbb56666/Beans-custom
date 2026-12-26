@@ -1332,7 +1332,7 @@ final class BeansCoverImageStore {
         configuration.requestCachePolicy = .returnCacheDataElseLoad
         // build75：封面请求别无限等、别一窝蜂抢带宽，正在看的
         // 卡片优先；慢图 15 秒放弃露出渐变底，不拖整排卡片。
-        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 30
         configuration.httpMaximumConnectionsPerHost = 8
         configuration.waitsForConnectivity = false

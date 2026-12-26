@@ -748,9 +748,10 @@ final class PluginPlatformRegistry: ObservableObject {
             for (index, level) in levels.enumerated() {
                 if Task.isCancelled { break }
                 usedLevel = level
-                // 首档最多等 15 秒（此前 20 秒正好撞上播放器
-                // 20 秒看门狗，转圈到头被取消跳跨平台）。
-                result = await attempt(level, timeout: index == 0 ? 15 : 10)
+                // 首档最多等 10 秒（build78：此前 15 秒，插件卡住
+                // 时用户转圈太久；超时说明插件本身卡住，尽快兜底，
+                // 档位选择不变、不降能拿到的音质）。
+                result = await attempt(level, timeout: index == 0 ? 10 : 8)
                 if result.url != nil { break }
                 // 超时/取消说明插件本身卡住，再逐档试只会更久转圈。
                 if result.error?.code == "timeout" || result.error?.code == "cancelled" {

@@ -610,7 +610,7 @@ final class PlayerManager: NSObject, ObservableObject {
         guard !queue.isEmpty else { return }
         // 单曲循环只影响自然播放结束；用户手动点击下一首时始终切换歌曲。
         advance()
-        loadCurrent()
+        loadCurrent(autoAdvance: !manual)
     }
 
     func previous() {
@@ -948,13 +948,130 @@ final class PlayerManager: NSObject, ObservableObject {
         updateNowPlaying()
     }
 
+    // MARK: - Apple Music 跳转（build78）
+
+    static func isAppleMusicSong(_ song: Song) -> Bool {
+        PluginPlatformRegistry.pluginSongItem(forKey: song.identityKey)?.platformID == "applemusic"
+    }
+
+    /// Apple 插件歌曲的 catalog id：条目 id 本身是数字，或从
+    /// 条目带的 music.apple.com 链接里提取。
+    private static func appleMusicCatalogID(for song: Song) -> String? {
+        guard let entry = PluginPlatformRegistry.pluginSongItem(forKey: song.identityKey),
+              entry.platformID == "applemusic" else { return nil }
+        let rawID = entry.item["id"]?.string ?? ""
+        if !rawID.isEmpty, rawID.allSatisfy(\.isNumber) { return rawID }
+        for key in ["url", "link", "shareUrl", "webUrl"] {
+            guard let text = entry.item[key]?.string,
+                  text.contains("music.apple.com") else { continue }
+            if let range = text.range(of: #"i=(\d+)"#, options: .regularExpression) {
+                return String(text[range].dropFirst(2))
+            }
+            let digits = text.split(separator: "/").last.map(String.init) ?? ""
+            let id = digits.prefix(while: \.isNumber)
+            if !id.isEmpty { return String(id) }
+        }
+        return nil
+    }
+
+    /// 自动切歌时跳过 Apple 歌：找到播放顺序里下一首非 Apple
+    /// 歌并定位过去。整队都是 Apple 歌返回 false。
+    private func skipToNextNonAppleSong() -> Bool {
+        guard !queue.isEmpty, !playOrder.isEmpty else { return false }
+        for step in 1...playOrder.count {
+            let pos = (orderPosition + step) % playOrder.count
+            let idx = playOrder[pos]
+            guard queue.indices.contains(idx) else { continue }
+            if !Self.isAppleMusicSong(queue[idx]) {
+                orderPosition = pos
+                currentIndex = idx
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 点 Apple 歌：停掉本 App 播放，用系统播放器把当前队列里
+    /// 的 Apple 歌设进 Apple Music 队列播放，再打开 Apple Music
+    /// 前台。拿不到 catalog id 就打开搜索页，不走跨平台匹配。
+    private func openInAppleMusic(_ song: Song) {
+        loadTask?.cancel()
+        loadTask = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        isPlaying = false
+        isBuffering = false
+        loadFailed = false
+        pushHistory(song)
+        savePersistedPlaybackState()
+        updateNowPlaying()
+        // 当前位置起、播放顺序里所有 Apple 歌的 catalog id，
+        // 整队交过去，Apple Music 里能连着播。
+        var storeIDs: [String] = []
+        if !playOrder.isEmpty {
+            for step in 0..<playOrder.count {
+                let idx = playOrder[(orderPosition + step) % playOrder.count]
+                guard queue.indices.contains(idx),
+                      let id = Self.appleMusicCatalogID(for: queue[idx]),
+                      !storeIDs.contains(id) else { continue }
+                storeIDs.append(id)
+            }
+        }
+        if storeIDs.isEmpty, let id = Self.appleMusicCatalogID(for: song) {
+            storeIDs = [id]
+        }
+        let openURL: URL? = storeIDs.first.map {
+            URL(string: "https://music.apple.com/cn/song/\($0)")
+        } ?? {
+            var components = URLComponents(string: "https://music.apple.com/cn/search")
+            components?.queryItems = [URLQueryItem(
+                name: "term", value: "\(song.name) \(song.artists)")]
+            return components?.url
+        }()
+        BeansLogger.shared.log(
+            "Apple 歌跳 Apple Music 播放：\(song.name)｜队列 \(storeIDs.count) 首",
+            level: .info)
+        Task { @MainActor in
+            ToastCenter.shared.show("已跳到 Apple Music 播放", duration: 1.5)
+        }
+        guard !storeIDs.isEmpty else {
+            if let openURL { UIApplication.shared.open(openURL) }
+            return
+        }
+        MPMediaLibrary.requestAuthorization { status in
+            DispatchQueue.main.async {
+                if status == .authorized {
+                    let systemPlayer = MPMusicPlayerController.systemMusicPlayer
+                    systemPlayer.setQueue(with: storeIDs)
+                    systemPlayer.play()
+                }
+                if let openURL { UIApplication.shared.open(openURL) }
+            }
+        }
+    }
+
     private func loadCurrent(
         resumeAt: Double? = nil,
         forceKugouStandard: Bool = false,
-        autoplay: Bool = true
+        autoplay: Bool = true,
+        autoAdvance: Bool = false
     ) {
         guard ensurePlaybackAllowed() else { return }
         guard let song = currentSong else { return }
+        // build78：Apple Music 插件没有播放能力（FairPlay），此前
+        // 点开走网易云跨平台匹配、失败一路跳酷狗。用户确认改成
+        // 点开直接跳 Apple Music App 本身播，不再匹配。自动切歌
+        // 撞上 Apple 歌不跳出 App，静默跳到下一首非 Apple 歌；
+        // 整队都是 Apple 歌时才整队交给 Apple Music 播。
+        if Self.isAppleMusicSong(song) {
+            if autoAdvance, skipToNextNonAppleSong() {
+                loadCurrent(autoAdvance: true)
+                return
+            }
+            openInAppleMusic(song)
+            return
+        }
         // build66：先取消上一首的取流任务再开新解析，旧请求不再
         // 占用插件串行队列和网络，切到哪首就只解析哪首。
         loadTask?.cancel()
@@ -1075,7 +1192,7 @@ final class PlayerManager: NSObject, ObservableObject {
             for attempt in 0..<3 {
                 let attemptStartedAt = Date()
                 if attempt > 0 {
-                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    try? await Task.sleep(nanoseconds: 300_000_000)
                     if Task.isCancelled { return }
                 }
                 urlString = nil
@@ -1374,6 +1491,9 @@ final class PlayerManager: NSObject, ObservableObject {
             for nextSong in upcoming.prefix(1) {
                 if Task.isCancelled { return }
                 guard self != nil else { return }
+                // build78：Apple 歌点开跳 Apple Music，预取它的
+                // 插件取流纯占队列、拖慢当前首，直接跳过。
+                if Self.isAppleMusicSong(nextSong) { continue }
                 _ = await PluginPlatformRegistry.shared.pluginPlaybackURL(for: nextSong)
             }
         }
@@ -2196,7 +2316,7 @@ final class PlayerManager: NSObject, ObservableObject {
                 self.updateNowPlaying()
             } else {
                 self.advance()
-                self.loadCurrent()
+                self.loadCurrent(autoAdvance: true)
             }
         }
         failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
