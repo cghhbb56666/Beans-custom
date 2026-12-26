@@ -4461,7 +4461,9 @@ struct DailySongsSheet: View {
             }
             .navigationTitle("今日推荐")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: beansLocalized("搜索每日推荐", "Search daily recommendations"))
+            // build79：去掉常驻搜索框，同 Coda 每日页（封面头+
+            // 播放/随机+列表）；此前粉色搜索框顶在最上面，
+            // 用户截图对比说汽水推荐页和 Coda 不一样、不好看。
             .beansDetailProfileToolbar()
             .task {
                 // 点卡时已经拉过歌了，进页不要再拉一遍：QQ 每日
@@ -4525,8 +4527,8 @@ struct DailySongsSheet: View {
             )
         case .qishui:
             return beansLocalized(
-                "汽水音乐暂不提供每日推荐。",
-                "Qishui daily recommendations are unavailable."
+                "汽水默认推荐，为你整理的今日歌曲。",
+                "Qishui picks for today."
             )
         case .bilibili:
             return beansLocalized(
